@@ -247,6 +247,7 @@ void test_seqlock() {
     std::atomic<bool> done{false};
     std::atomic<std::uint64_t> torn{0}, reads{0};
     std::vector<std::thread> readers;
+    readers.reserve(2);
     for (int r = 0; r < 2; ++r)
         readers.emplace_back([&] {
             std::uint64_t last = 0;
@@ -274,6 +275,7 @@ void test_broadcast_ring_threads() {
     std::vector<Ring::Reader> readers{Ring::Reader(*ring), Ring::Reader(*ring)};
     std::atomic<bool> ok{true};
     std::vector<std::thread> ts;
+    ts.reserve(2);
     std::vector<std::uint64_t> got(2), lost(2);
     for (int r = 0; r < 2; ++r)
         ts.emplace_back([&, r] {
@@ -361,7 +363,7 @@ void test_logger() {
         CHECK(lg.written() + lg.dropped() == 5001);
         CHECK(lg.written() > 0);
     }
-    std::rewind(f);
+    std::fseek(f, 0, SEEK_SET);
     char line[256];
     int lines = 0;
     bool seen = false;
@@ -382,13 +384,17 @@ void test_sockets() {
     net::Fd rx = net::udp_receiver(group, o, &err);
     CHECK(static_cast<bool>(rx));
     net::Fd tx = net::udp_sender(o);
+    usleep(200'000);  // let the kernel switch timestamping on (see below)
     const sockaddr_in dst = group.addr();
     for (int k = 0; k < 50; ++k) {
         std::uint64_t v = static_cast<std::uint64_t>(k);
         sendto(tx.get(), &v, sizeof v, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof dst);
     }
     net::UdpBatch batch(16);
-    int got = 0;
+    // The kernel turns receive timestamping on asynchronously (a static key flipped from a
+    // work queue), so the first packets after the socket option is set may come without
+    // one. Require timestamps to be sane when present, and present on some packets.
+    int got = 0, stamped_count = 0;
     bool stamped = true, order = true;
     for (int tries = 0; tries < 1000 && got < 50; ++tries) {
         const int n = batch.receive(rx.get());
@@ -397,13 +403,17 @@ void test_sockets() {
             std::memcpy(&v, batch.data(i), 8);
             order = order && v == static_cast<std::uint64_t>(got);
             const std::uint64_t now = net::realtime_ns();
-            stamped = stamped && batch.kernel_ns(i) > now - 5'000'000'000ull && batch.kernel_ns(i) <= now;
+            if (batch.kernel_ns(i)) {
+                ++stamped_count;
+                stamped = stamped && batch.kernel_ns(i) > now - 5'000'000'000ull && batch.kernel_ns(i) <= now;
+            }
             ++got;
         }
         if (!n) usleep(1000);
     }
     CHECK(got == 50 && order);
     CHECK(stamped);
+    CHECK(stamped_count > 0);
 
     // epoll dispatch.
     net::EventLoop loop;
@@ -429,13 +439,13 @@ void test_sockets() {
             sendto(tx.get(), &w, sizeof w, 0, reinterpret_cast<const sockaddr*>(&d2), sizeof d2);
         }
         int n = 0;
-        bool ok = true, ts_ok = true;
+        bool ok = true, ts_ok = false;
         for (int tries = 0; tries < 2000 && n < 40; ++tries) {
             if (!ur.poll([&](const net::UringUdpReceiver::Packet& p) {
                     std::uint64_t w;
                     std::memcpy(&w, p.data, 8);
                     ok = ok && p.size == 8 && w == static_cast<std::uint64_t>(n) + 100;
-                    ts_ok = ts_ok && p.kernel_ns > 0;
+                    ts_ok = ts_ok || p.kernel_ns > 0;
                     ++n;
                 }))
                 usleep(500);

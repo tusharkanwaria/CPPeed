@@ -5,13 +5,53 @@ on:
   pull_request:
 jobs:
   test:
+    name: test (${{ matrix.cxx }}, ${{ matrix.sanitize || 'release' }})
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
-        sanitize: ["", "address,undefined", "thread"]
+        include:
+          - { cxx: g++, sanitize: "" }
+          - { cxx: g++, sanitize: "address,undefined" }
+          - { cxx: g++, sanitize: "thread" }
+          - { cxx: clang++, sanitize: "" }
+          - { cxx: clang++, sanitize: "address,undefined" }
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - run: cmake -B build -DCPEED_SANITIZE="${{ matrix.sanitize }}"
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev
+      - run: cmake -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DCPEED_SANITIZE="${{ matrix.sanitize }}"
       - run: cmake --build build -j
       - run: ctest --test-dir build --output-on-failure
+
+  fuzz:
+    # Coverage-guided fuzzing (libFuzzer + ASan/UBSan) of every parser that reads bytes
+    # from outside the process, one minute each.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev clang-18 libclang-rt-18-dev
+      - run: |
+          cmake -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                -DCPEED_FUZZ=ON -DCPEED_SANITIZE=address,undefined
+          cmake --build build -j --target fuzz_itch fuzz_moldudp64 fuzz_soup_ouch fuzz_binance_json cpeed_itch
+      - name: Seed corpus
+        run: |
+          mkdir -p corpus/itch corpus/moldudp64 corpus/soup_ouch corpus/binance_json
+          ./build/cpeed_itch --synthetic 3000 --symbols 5 --write day.itch
+          head -c 4000 day.itch > corpus/itch/synthetic
+          printf '{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[["97000.01","0.5"]],"a":[["97000.02","1.25"]]}' > corpus/binance_json/depth
+      - name: Fuzz (60 s per target)
+        run: |
+          for t in itch moldudp64 soup_ouch binance_json; do
+            ./build/fuzz_$t corpus/$t -max_total_time=60 -max_len=4096 -timeout=10 -print_final_stats=1 2>&1 | tail -12
+          done
+
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev clang-18 clang-tidy-18
+      - run: cmake -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - run: |
+          clang-tidy-18 -p build --quiet apps/cpeed_itch.cpp apps/cpeed_venue.cpp apps/cpeed_t2t.cpp \
+            apps/cpeed_md_reader.cpp tests/test_itch.cpp tests/test_lowlatency.cpp

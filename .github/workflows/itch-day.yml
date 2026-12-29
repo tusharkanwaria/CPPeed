@@ -1,7 +1,8 @@
 name: itch-day
 # Replays a full NASDAQ TotalView-ITCH 5.0 trading day (NASDAQ's public sample file,
-# ~4.8 GB compressed) through cpeed_itch and publishes throughput, per-message latency
-# and the integrity checks. Manual, plus weekly so the numbers stay current.
+# ~4.8 GB compressed, 368 M messages) through cpeed_itch and publishes throughput,
+# per-message latency, integrity checks, the effect of each compiler option, huge vs
+# 4 KB pages, and the books of a few symbols at noon. Manual, plus weekly.
 on:
   workflow_dispatch:
     inputs:
@@ -29,17 +30,35 @@ jobs:
           {
             echo "## Full NASDAQ day: ${FILE}"
             echo '```'
-            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock \
-              --top AAPL,MSFT,AMZN,QQQ,TSLA --json day.json
+            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock --json day.json
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY" result.md
-      - name: Same day without software prefetch
+      - name: Books at noon
         run: |
           {
-            echo "## Without prefetch"
+            echo "## Books at 12:00:00"
             echo '```'
-            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock --prefetch 0 --no-timing
+            gzip -dc day.gz | ./build/cpeed_itch - --no-timing --until 12:00:00 --top AAPL,MSFT,AMZN,QQQ,TSLA | sed -n '/stopped at/,$p'
             echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - name: Software prefetch and page size
+        run: |
+          {
+            echo "## Prefetch and page size (same day, no per-message timing)"
+            echo '| Variant | Parse + book, mean |'
+            echo '|---|---|'
+            for v in "prefetch 8, 2 MB pages|--prefetch 8 --pages huge" "no prefetch, 2 MB pages|--prefetch 0 --pages huge" \
+                     "prefetch 8, 4 KB pages|--prefetch 8 --pages small" "no prefetch, 4 KB pages|--prefetch 0 --pages small"; do
+              r=$(gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --no-timing ${v#*|} \
+                  | sed -n 's/.*= \([0-9.]*\) M msgs\/s, \([0-9.]*\) ns\/msg.*/\2 ns\/msg (\1 M msgs\/s)/p')
+              echo "| ${v%%|*} | $r |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - name: Compiler options
+        run: |
+          {
+            echo "## Compiler options (same day)"
+            WORK=$PWD/variants CORE=1 scripts/compare_builds.sh day.gz
           } | tee -a "$GITHUB_STEP_SUMMARY" result.md
       - uses: actions/upload-artifact@v4
         with:

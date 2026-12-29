@@ -74,15 +74,16 @@ public:
             const std::size_t map = huge ? n + kHugePage : n;
             void* p = mmap(nullptr, map, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) return b;
-            auto addr = reinterpret_cast<std::uintptr_t>(p);
+            char* base = static_cast<char*>(p);
+            char* start = base;
             if (huge) {
-                const std::uintptr_t aligned = (addr + kHugePage - 1) & ~(kHugePage - 1);
-                if (aligned > addr) munmap(p, aligned - addr);
-                const std::uintptr_t end = addr + map, keep_end = aligned + n;
-                if (end > keep_end) munmap(reinterpret_cast<void*>(keep_end), end - keep_end);
-                addr = aligned;
+                const std::size_t mis = reinterpret_cast<std::uintptr_t>(base) % kHugePage;
+                start = base + (mis ? kHugePage - mis : 0);
+                if (start > base) munmap(base, static_cast<std::size_t>(start - base));
+                char* end = base + map;
+                if (end > start + n) munmap(start + n, static_cast<std::size_t>(end - (start + n)));
             }
-            b.p_ = reinterpret_cast<void*>(addr);
+            b.p_ = start;
             b.n_ = n;
             b.kind_ = huge ? PageKind::Transparent : PageKind::Small;
             madvise(b.p_, n, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);

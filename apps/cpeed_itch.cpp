@@ -49,6 +49,7 @@ struct Options {
     bool timing = true;
     int prefetch = 4;  // messages ahead; 0 = off
     std::size_t max_messages = ~std::size_t{0};
+    std::uint64_t until_ns = 0;  // stop at this ITCH timestamp (ns since midnight)
     int repeat = 1;
     std::vector<std::string> top;
     std::string json;
@@ -69,6 +70,7 @@ struct Options {
         "  --no-timing           no per-message timestamps (pure throughput)\n"
         "  --prefetch K          prefetch the order slot K messages ahead (default 4; 0 = off)\n"
         "  --max N               stop after N messages\n"
+        "  --until HH:MM:SS      stop at this time of the trading day (books as of then)\n"
         "  --repeat K            in-memory inputs: run K times, report the fastest\n"
         "  --top SYM[,SYM]       print the final book of these symbols\n"
         "  --json FILE           write the results as JSON\n",
@@ -100,6 +102,14 @@ Options parse(int argc, char** argv) {
         else if (a == "--no-timing") o.timing = false;
         else if (a == "--prefetch") o.prefetch = std::stoi(value());
         else if (a == "--max") o.max_messages = std::stoull(value());
+        else if (a == "--until") {
+            const std::string v = value();
+            unsigned h = 0, m = 0;
+            double sec = 0;
+            if (std::sscanf(v.c_str(), "%u:%u:%lf", &h, &m, &sec) < 2) usage();
+            o.until_ns = (static_cast<std::uint64_t>(h) * 3600 + m * 60) * 1'000'000'000ull +
+                         static_cast<std::uint64_t>(sec * 1e9);
+        }
         else if (a == "--repeat") o.repeat = std::max(1, std::stoi(value()));
         else if (a == "--top") {
             std::string v = value();
@@ -146,10 +156,12 @@ struct Run {
     std::uint64_t handler_ticks = 0;  // time inside the parse/book loop, I/O excluded
     double wall_s = 0;
     bool stop = false;
+    std::uint64_t last_ts = 0;  // ITCH timestamp of the last message processed
 };
 
-template <bool Timing, class Books>
-std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, int prefetch, std::size_t max) {
+template <bool Timing, bool Until, class Books>
+std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, int prefetch, std::size_t max,
+                    std::uint64_t until) {
     FrameCursor cur(p, n), ahead(p, n);
     const std::byte* am;
     std::size_t alen;
@@ -165,6 +177,16 @@ std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, i
         if (prefetch > 0 && ahead.next(am, alen) && kHasRef[static_cast<unsigned char>(am[0])] && alen >= 19)
             books.prefetch(sys::load_be64(am + 11));
         const auto type = static_cast<unsigned char>(m[0]);
+        if constexpr (Until) {
+            if (len >= 11) {
+                const std::uint64_t ts = sys::load_be48(m + 5);
+                if (ts >= until) {
+                    run.stop = true;
+                    break;
+                }
+                run.last_ts = ts;
+            }
+        }
         const Result r = dispatch(m, len, books);
         ++run.by_type[type];
         ++run.messages;
@@ -186,8 +208,11 @@ std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, i
 
 template <class Books>
 std::size_t process_any(const std::byte* p, std::size_t n, Books& books, Run& run, const Options& o) {
-    return o.timing ? process<true>(p, n, books, run, o.prefetch, o.max_messages)
-                    : process<false>(p, n, books, run, o.prefetch, o.max_messages);
+    if (o.until_ns)
+        return o.timing ? process<true, true>(p, n, books, run, o.prefetch, o.max_messages, o.until_ns)
+                        : process<false, true>(p, n, books, run, o.prefetch, o.max_messages, o.until_ns);
+    return o.timing ? process<true, false>(p, n, books, run, o.prefetch, o.max_messages, 0)
+                    : process<false, false>(p, n, books, run, o.prefetch, o.max_messages, 0);
 }
 
 using Books = MarketBooks<>;
@@ -352,6 +377,12 @@ int main(int argc, char** argv) {
     std::printf("handler time: %.3f s = %.1f M msgs/s, %.1f ns/msg mean (parse + book update; I/O excluded)\n",
                 handler_s, mps / 1e6, handler_s * 1e9 / static_cast<double>(run.messages));
     std::printf("wall time: %.3f s including I/O%s\n", run.wall_s, gz ? " and decompression" : "");
+    if (o.until_ns) {
+        const std::uint64_t t = run.last_ts / 1'000'000'000ull;
+        std::printf("stopped at %02llu:%02llu:%02llu (--until): books below are as of that time\n",
+                    static_cast<unsigned long long>(t / 3600), static_cast<unsigned long long>(t / 60 % 60),
+                    static_cast<unsigned long long>(t % 60));
+    }
     if (o.timing) {
         std::printf("\nper-message latency, ns (one TSC read per message; includes ~%.0f ns of timestamp cost):\n",
                     static_cast<double>(ts_cost) / tpn);

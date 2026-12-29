@@ -151,8 +151,10 @@ struct Model {
         O& o = it->second;
         by = std::min(by, o.shares);
         auto& side = (o.sell ? asks : bids)[o.loc];
-        if ((side[o.price] -= by) == 0) side.erase(o.price);
-        if ((o.shares -= by) == 0) orders.erase(it);
+        side[o.price] -= by;
+        if (side[o.price] == 0) side.erase(o.price);
+        o.shares -= by;
+        if (o.shares == 0) orders.erase(it);
     }
     void on(const AddOrder& m) { add(m.ref, m.locate, m.side == 'S', m.price, m.shares); }
     void on(const OrderExecuted& m) { reduce(m.ref, m.shares); }

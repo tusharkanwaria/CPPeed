@@ -1,0 +1,26 @@
+# Checks that find real problems in this code base; style is left to the formatter.
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  -bugprone-branch-clone,
+  -bugprone-exception-escape,
+  -bugprone-unchecked-optional-access,
+  -bugprone-switch-missing-default-case,
+  -bugprone-macro-parentheses,
+  -bugprone-reserved-identifier,
+  performance-*,
+  -performance-enum-size,
+  -performance-avoid-endl,
+  clang-analyzer-*,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-security.insecureAPI.*,
+  modernize-use-nullptr,
+  modernize-use-override,
+  modernize-use-emplace,
+  misc-redundant-expression,
+  misc-unused-using-decls
+WarningsAsErrors: "*"
+HeaderFilterRegex: "include/cpeed/(itch|mold|ouch|ipc|log|sys|net/(udp|tcp|epoll|uring))"
