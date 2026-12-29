@@ -72,6 +72,17 @@ add_executable(cpeed_itch_tests tests/test_itch.cpp)
 target_link_libraries(cpeed_itch_tests PRIVATE cpeed)
 add_test(NAME cpeed_itch_tests COMMAND cpeed_itch_tests)
 
+add_executable(cpeed_venue apps/cpeed_venue.cpp)
+target_link_libraries(cpeed_venue PRIVATE cpeed)
+add_executable(cpeed_t2t apps/cpeed_t2t.cpp)
+target_link_libraries(cpeed_t2t PRIVATE cpeed)
+add_executable(cpeed_md_reader apps/cpeed_md_reader.cpp)
+target_link_libraries(cpeed_md_reader PRIVATE cpeed)
+
+add_executable(cpeed_lowlatency_tests tests/test_lowlatency.cpp)
+target_link_libraries(cpeed_lowlatency_tests PRIVATE cpeed)
+add_test(NAME cpeed_lowlatency_tests COMMAND cpeed_lowlatency_tests)
+
 add_executable(cpeed_backtest_tests tests/test_backtest.cpp)
 target_link_libraries(cpeed_backtest_tests PRIVATE cpeed)
 add_test(NAME cpeed_backtest_tests COMMAND cpeed_backtest_tests)
@@ -92,6 +103,9 @@ if(OpenSSL_FOUND)
   add_test(NAME cpeed_trading_tests COMMAND cpeed_trading_tests)
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
+    add_test(NAME cpeed_t2t_integration
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/t2t_integration.py
+                     $<TARGET_FILE:cpeed_venue> $<TARGET_FILE:cpeed_t2t> $<TARGET_FILE:cpeed_md_reader>)
     add_test(NAME cpeed_live_integration
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/live_integration.py
                      $<TARGET_FILE:cpeed_live>)

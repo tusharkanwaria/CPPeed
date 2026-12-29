@@ -51,11 +51,13 @@ public:
 
     // "p50 95, p90 120, p99 270, p99.9 450, p99.99 2100, max 31000" after `scale`
     // (e.g. ticks per ns) is divided out.
-    std::string summary(double scale = 1.0, const char* unit = "ns") const {
-        char buf[256];
+    std::string summary(double scale = 1.0, const char* unit = "ns", int decimals = 0) const {
+        char buf[320];
         auto q = [&](double p) { return static_cast<double>(percentile(p)) / scale; };
-        std::snprintf(buf, sizeof buf, "p50 %.0f, p90 %.0f, p99 %.0f, p99.9 %.0f, p99.99 %.0f, max %.0f %s", q(50), q(90),
-                      q(99), q(99.9), q(99.99), static_cast<double>(max_) / scale, unit);
+        const int d = decimals;
+        std::snprintf(buf, sizeof buf, "p50 %.*f, p90 %.*f, p99 %.*f, p99.9 %.*f, p99.99 %.*f, max %.*f %s (n=%llu)", d, q(50),
+                      d, q(90), d, q(99), d, q(99.9), d, q(99.99), d, static_cast<double>(max_) / scale, unit,
+                      static_cast<unsigned long long>(count_));
         return buf;
     }
     std::uint64_t percentile(double p) const {
