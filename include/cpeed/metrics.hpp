@@ -3,6 +3,8 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <string>
 #include "types.hpp"
 
 namespace cpeed {
@@ -13,13 +15,48 @@ inline Nanos now_ns() {
                                   .count());
 }
 
-// Log-linear histogram: 16 sub-buckets per power of two (about 6% resolution).
+// Log-linear histogram: 16 sub-buckets per power of two (about 6% resolution), fixed
+// 7.8 KB, O(1) record with no branches beyond the max update. Units are whatever the
+// caller records (nanoseconds, or raw TSC ticks converted at report time).
 class LatencyHistogram {
 public:
     void record(std::uint64_t ns) {
         ++buckets_[bucket(ns)];
         ++count_;
+        sum_ += ns;
         if (ns > max_) max_ = ns;
+    }
+
+    // Coordinated-omission correction (as in HdrHistogram): when a measurement loop sends
+    // at a fixed interval, a stall of length v also delayed the requests that should have
+    // been sent during it. Record those back-filled samples too, or the tail looks better
+    // than what a client sending on schedule would see.
+    void record_corrected(std::uint64_t v, std::uint64_t expected_interval) {
+        record(v);
+        if (expected_interval == 0) return;
+        for (std::uint64_t missing = v > expected_interval ? v - expected_interval : 0; missing >= expected_interval;
+             missing -= expected_interval)
+            record(missing);
+    }
+
+    void merge(const LatencyHistogram& o) {
+        for (std::size_t i = 0; i < buckets_.size(); ++i) buckets_[i] += o.buckets_[i];
+        count_ += o.count_;
+        sum_ += o.sum_;
+        if (o.max_ > max_) max_ = o.max_;
+    }
+
+    void reset() { *this = LatencyHistogram{}; }
+    double mean() const { return count_ ? static_cast<double>(sum_) / static_cast<double>(count_) : 0; }
+
+    // "p50 95, p90 120, p99 270, p99.9 450, p99.99 2100, max 31000" after `scale`
+    // (e.g. ticks per ns) is divided out.
+    std::string summary(double scale = 1.0, const char* unit = "ns") const {
+        char buf[256];
+        auto q = [&](double p) { return static_cast<double>(percentile(p)) / scale; };
+        std::snprintf(buf, sizeof buf, "p50 %.0f, p90 %.0f, p99 %.0f, p99.9 %.0f, p99.99 %.0f, max %.0f %s", q(50), q(90),
+                      q(99), q(99.9), q(99.99), static_cast<double>(max_) / scale, unit);
+        return buf;
     }
     std::uint64_t percentile(double p) const {
         const auto target = static_cast<std::uint64_t>(p / 100.0 * static_cast<double>(count_));
@@ -44,7 +81,7 @@ private:
         return (16 + i % 16) << (i / 16 - 1);
     }
     std::array<std::uint64_t, 61 * 16> buckets_{};
-    std::uint64_t count_{0}, max_{0};
+    std::uint64_t count_{0}, max_{0}, sum_{0};
 };
 
 // Order-sensitive fingerprint of the outbound order stream, to verify replay.

@@ -11,7 +11,13 @@
 #include <vector>
 #include "cpeed/binance/driver.hpp"
 #include "cpeed/engine.hpp"
+#include "cpeed/itch/book.hpp"
+#include "cpeed/itch/parser.hpp"
+#include "cpeed/itch/synthetic.hpp"
 #include "cpeed/session.hpp"
+#include "cpeed/sys/cpu.hpp"
+#include "cpeed/sys/perf.hpp"
+#include "cpeed/sys/tsc.hpp"
 
 using namespace cpeed;
 namespace bn = cpeed::binance;
@@ -19,6 +25,7 @@ namespace bn = cpeed::binance;
 namespace {
 
 volatile std::uint64_t g_sink;  // defeats dead-code elimination
+const sys::TscClock g_clock;     // distributions are recorded in TSC ticks, converted at report time
 
 struct Row {
     std::string name, result, note;
@@ -76,15 +83,21 @@ void bench_order_book() {
         }
     }
     auto book = std::make_unique<OrderBook>();
-    const double ns = best_mean_ns(kOps, [&] {
+    auto run = [&] {
         book->clear();
         for (const Op& o : ops) {
             if (o.add) book->add(o.id, o.side, o.price, o.qty);
             else book->reduce(o.id, o.qty);
         }
         g_sink = static_cast<std::uint64_t>(book->best_bid());
-    });
-    add("Order book add/cancel (L3, ~2k live orders)", fmt("%.1f ns/op", ns), "hash table + flat price ladder, no allocation");
+    };
+    const double ns = best_mean_ns(kOps, run);
+    sys::PerfCounters perf;
+    perf.start();
+    run();
+    const auto c = perf.stop();
+    add("Order book add/cancel (L3, ~2k live orders)", fmt("%.1f ns/op", ns),
+        "hash table + flat price ladder, no allocation; " + sys::PerfCounters::describe(c, kOps));
 }
 
 void bench_spsc() {
@@ -122,17 +135,15 @@ void bench_spsc() {
     });
     LatencyHistogram rtt;
     for (int k = 0; k < kRounds; ++k) {
-        const Nanos s = now_ns();
+        const std::uint64_t s = sys::rdtsc_begin();
         a2b->try_push(static_cast<std::uint64_t>(k));
         std::uint64_t x;
         while (!b2a->try_pop(x)) {
         }
-        rtt.record(now_ns() - s);
+        rtt.record(sys::rdtsc_end() - s);
     }
     echo.join();
-    add("SPSC round trip between threads", fmt("p50 %.0f ns, p99 %.0f ns", static_cast<double>(rtt.percentile(50)),
-                                                static_cast<double>(rtt.percentile(99))),
-        "two cache-line transfers; includes timer cost");
+    add("SPSC round trip between threads", rtt.summary(g_clock.ticks_per_ns()), "two cache-line transfers; includes timer cost");
 }
 
 void bench_engine() {
@@ -157,18 +168,17 @@ void bench_engine() {
     g_sink = orders;
     add("Engine: market data event -> decision", fmt("%.0f ns/event", ns),
         "book update + strategy + risk + OMS (market maker)");
-    // Distribution, per call (includes ~20 ns of timer overhead).
+    // Distribution, per call: fenced TSC reads around each call, recorded in ticks.
     auto e = std::make_unique<Engine>(cfg);
     LatencyHistogram h;
     for (const auto& ev : events) {
-        const Nanos t0 = now_ns();
+        const std::uint64_t t0 = sys::rdtsc_begin();
         e->on_event(ev, [&](const OrderRequest&) { ++orders; });
-        h.record(now_ns() - t0);
+        h.record(sys::rdtsc_end() - t0);
     }
-    add("Engine per event, distribution", fmt("p50 %.0f ns, p99 %.0f ns, p99.9 %.0f ns",
-                                              static_cast<double>(h.percentile(50)), static_cast<double>(h.percentile(99)),
-                                              static_cast<double>(h.percentile(99.9))),
-        "per-call timing");
+    const double overhead = static_cast<double>(sys::TscClock::overhead_ticks()) / g_clock.ticks_per_ns();
+    add("Engine per event, distribution", h.summary(g_clock.ticks_per_ns()),
+        fmt("fenced TSC per call; includes ~%.0f ns of timer cost", overhead));
 }
 
 std::string level(Price p, Qty q) {
@@ -248,11 +258,45 @@ void bench_binance() {
         fmt("%.0f k msgs/s per core: backtest speed", 1e6 / per_msg));
 }
 
+void bench_itch() {
+    itch::SyntheticConfig cfg;
+    cfg.messages = 3'000'000;
+    cfg.symbols = 2000;
+    const std::vector<std::byte> day = itch::SyntheticDay(cfg).generate();
+    for (int prefetch : {0, 8}) {
+        double best = 1e300;
+        for (int rep = 0; rep < 3; ++rep) {
+            auto books = std::make_unique<itch::MarketBooks<>>(1u << 22);
+            itch::FrameCursor cur(day.data(), day.size()), ahead(day.data(), day.size());
+            const std::byte* m;
+            std::size_t len, n = 0;
+            for (int k = 0; k < prefetch && ahead.next(m, len); ++k) {
+            }
+            const std::uint64_t t0 = sys::rdtsc_begin();
+            while (cur.next(m, len)) {
+                const std::byte* am;
+                std::size_t alen;
+                if (prefetch && ahead.next(am, alen) && alen >= 19) books->prefetch(sys::load_be64(am + 11));
+                itch::dispatch(m, len, *books);
+                ++n;
+            }
+            best = std::min(best, g_clock.to_ns(static_cast<double>(sys::rdtsc_end() - t0)) / static_cast<double>(n));
+            g_sink = books->stats().top_changes;
+        }
+        add(prefetch ? "ITCH 5.0 parse + full-market book, prefetch 8 ahead" : "ITCH 5.0 parse + full-market book, no prefetch",
+            fmt("%.1f ns/msg (%.1f M msgs/s)", best, 1e3 / best),
+            "synthetic day, 3 M messages, 2,000 symbols, 64 MB order table");
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::fprintf(stderr, "running benchmarks (single run, %u hardware threads)...\n", std::thread::hardware_concurrency());
+    std::fprintf(stderr, "running benchmarks...\n");
+    std::printf("Machine: %s. TSC %.2f GHz (invariant: %s).\n\n", sys::machine_report().summary().c_str(), g_clock.ghz(),
+                sys::tsc_is_invariant() ? "yes" : "no");
     bench_order_book();
+    bench_itch();
     bench_engine();
     bench_binance();
     bench_spsc();
