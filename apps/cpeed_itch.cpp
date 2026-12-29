@@ -47,7 +47,7 @@ struct Options {
     bool lock = false;
     int core = -1;
     bool timing = true;
-    int prefetch = 4;  // messages ahead; 0 = off
+    int prefetch = 8;  // messages ahead; 0 = off
     std::size_t max_messages = ~std::size_t{0};
     std::uint64_t until_ns = 0;  // stop at this ITCH timestamp (ns since midnight)
     int repeat = 1;
@@ -68,7 +68,7 @@ struct Options {
         "  --lock                mlockall: no page faults or swap after warm-up\n"
         "  --core N              pin to core N\n"
         "  --no-timing           no per-message timestamps (pure throughput)\n"
-        "  --prefetch K          prefetch the order slot K messages ahead (default 4; 0 = off)\n"
+        "  --prefetch K          prefetch the order slot K messages ahead (default 8; 0 = off)\n"
         "  --max N               stop after N messages\n"
         "  --until HH:MM:SS      stop at this time of the trading day (books as of then)\n"
         "  --repeat K            in-memory inputs: run K times, report the fastest\n"

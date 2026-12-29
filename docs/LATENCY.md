@@ -51,8 +51,8 @@ sits on 2 MB huge pages, and memory is locked.
 |---|---|
 | Messages | 368,366,634 (A 163.0 M, D 158.3 M, U 27.2 M, E 8.1 M, X 4.7 M, I 3.7 M, F 1.7 M, P 1.3 M, ...) |
 | Symbols | 8,713 |
-| Throughput, one core | **13.1 M messages/s**, 76.3 ns/message mean, I/O and decompression excluded |
-| Per message | p50 **49 ns**, p90 160 ns, p99 **345 ns**, p99.9 518 ns, p99.99 1.6 µs |
+| Throughput, one core | **14.3 M messages/s**, 70.2 ns/message mean, I/O and decompression excluded |
+| Per message (with a timestamp on every message: 12.8–13.1 M messages/s) | p50 **49 ns**, p90 160 ns, p99 **345 ns**, p99.9 518 ns, p99.99 1.6 µs |
 | Peak live orders | 1,742,866 (order table: 4 M slots, 64 MB, never rehashed) |
 | Integrity | 0 unknown order references, 0 duplicate references, 0 over-executions, **0 book/order-table mismatches** |
 | Machine | GitHub Actions runner: AMD EPYC 9V74, 4 vCPUs, shared host |
@@ -108,8 +108,9 @@ message n is processed.
 |---|---|---|---|---|---|---|
 | Synthetic, ns/message | 97.0 | 79.1 | 66.4 | 60.0 | 56.3 | 56.7 |
 
-Full day: **103.5 → 76.3 ns/message (−26%)** with K = 4. Eight messages ahead covers a
-memory latency of ~80–100 ns at ~50 ns per message; further ahead buys nothing.
+Full day: **106.9 → 70.2 ns/message (−34%)** with K = 8 (2 MB pages, no per-message
+timing; table below). Eight messages ahead covers a memory latency of ~80–100 ns at
+~50–70 ns per message; further ahead buys nothing.
 
 ### Order table layout
 
@@ -146,27 +147,33 @@ The order table is allocated with `MAP_HUGETLB` when 2 MB pages are reserved
 report what the kernel actually provided. A 64 MB table is 16,384 4 KB pages, far more than
 the L2 TLB holds, so random probes also miss the TLB; with 2 MB pages it is 32 entries.
 
-| Pages | Synthetic | Full day |
-|---|---|---|
-| 4 KB | 63.2 ns/message | see the workflow summary |
-| 2 MB (THP) | 58.8 ns/message | see the workflow summary |
+| Order table pages | Synthetic | Full day, prefetch 8 | Full day, no prefetch |
+|---|---|---|---|
+| 4 KB | 63.2 ns/message | 75.9 ns/message | 116.2 ns/message |
+| 2 MB | 58.8 (THP) | **70.2** (hugetlbfs) | 106.9 (hugetlbfs) |
+
+Huge pages are worth ~8% whether or not the misses are prefetched: prefetching hides the
+cache miss but the page walk for a 64 MB table spread over 16,384 small pages is still
+there.
 
 ### Compiler options
 
 `scripts/compare_builds.sh` builds the handler five ways and replays the same input
 (PGO is trained on a *different* synthetic day so the profile is not fitted to the test):
 
-| Build | Synthetic, ns/message |
-|---|---|
-| -O2 | 59.4 |
-| -O3 | 55.7 |
-| -O3 -march=native | 59.9 |
-| + LTO | 56.1 |
-| + PGO | **51.9** |
+| Build | Synthetic (2-vCPU Intel VM) | Full day (AMD EPYC runner) |
+|---|---|---|
+| -O2 | 59.4 | 80.6 |
+| -O3 | 55.7 | 77.9 |
+| -O3 -march=native | 59.9 | 76.1 |
+| + LTO | 56.1 | 73.7 |
+| + PGO | **51.9** | **72.3** |
 
-On this VM the differences between -O2, -O3, native and LTO are inside the run-to-run
-noise; PGO's ~7% is consistent (it lays out the message-type switch and the probe loops by
-observed frequency). The full-day version of this table is produced by the workflow.
+(ns/message; the full-day column was measured with prefetch 4 and transparent huge pages, so it is not
+comparable with the tables above.) On the full day each step helps a little and the total
+is −10%; on the noisy VM only PGO stands out of the run-to-run noise. PGO lays out the
+message-type switch and the probe loops by observed frequency; it is trained on a
+synthetic day, not the measured one.
 
 ## 4. The network path
 

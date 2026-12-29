@@ -17,10 +17,12 @@ library, namespace and binaries use the short name `cpeed`.
 | A full NASDAQ day ([workflow](.github/workflows/itch-day.yml), 30 Jan 2019) | |
 |---|---|
 | Messages / symbols | **368,366,634** / 8,713 |
-| One core, parse + book update | **13.1 M messages/s**, 76 ns/message mean |
-| Per message | p50 **49 ns**, p99 **345 ns**, p99.99 1.6 µs |
+| One core, parse + book update | **14.3 M messages/s**, 70 ns/message mean |
+| Per message (timestamped individually) | p50 **49 ns**, p99 **345 ns**, p99.99 1.6 µs |
 | Book integrity | 0 unknown order references, 0 book/order-table mismatches |
-| Software prefetch of order slots | 103.5 → 76.3 ns/message (−26%) |
+| Software prefetch of order slots | 106.9 → 70.2 ns/message (−34%) |
+| 2 MB pages instead of 4 KB for the order table | 75.9 → 70.2 ns/message (−7.5%) |
+| -O2 → -O3 -march=native + LTO + PGO | 80.6 → 72.3 ns/message (−10%) |
 
 | Tick-to-trade on one host (loopback, 2-vCPU VM) | p50 | p99 |
 |---|---|---|
@@ -143,7 +145,7 @@ Method and full tables: [docs/LATENCY.md](docs/LATENCY.md) and [docs/BENCHMARKS.
 
 | Benchmark | Result |
 |---|---|
-| ITCH full NASDAQ day, one core (GitHub runner, AMD EPYC) | 13.1 M msgs/s; p50 49 ns, p99 345 ns per message |
+| ITCH full NASDAQ day, one core (GitHub runner, AMD EPYC) | 14.3 M msgs/s; p50 49 ns, p99 345 ns per message |
 | ITCH synthetic day (VM) | 48 ns/msg with prefetch, 74 ns without |
 | Engine, market data event → decision (mean) | 43–70 ns |
 | Order book add/cancel (crypto engine) | ~12 ns |

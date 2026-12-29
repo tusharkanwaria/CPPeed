@@ -7,9 +7,9 @@ Notes for presenting CPPeed on a CV and in interviews for low-latency / quant de
 **CPPeed: low-latency trading system (C++20)**, github.com/tusharkanwaria/CPPeed
 
 - Wrote a NASDAQ TotalView-ITCH 5.0 feed handler that rebuilds the order books of all
-  8,713 symbols from a full trading day (368 M messages) at 13.1 M messages/s on one core,
+  8,713 symbols from a full trading day (368 M messages) at 14.3 M messages/s on one core,
   p50 49 ns / p99 345 ns per message, with zero book inconsistencies; software prefetch of
-  hash-table slots cut the cost per message by 26%.
+  hash-table slots cut the cost per message by 34% and huge pages by a further 8%.
 - Built a tick-to-trade loop: MoldUDP64 multicast with A/B arbitration and retransmission
   requests, full-market L3 books, and OUCH 4.2 orders over SoupBinTCP; ~1.9 µs from the
   kernel's receive timestamp to the order's `send()`, ~450 ns of it in user space.
@@ -51,7 +51,7 @@ backtest validation.
    tested against a fake exchange that verifies signatures and injects rate limits,
    unknown statuses, partial fills and crashes mid-order."
 5. **The NASDAQ path.** "I took the same ideas to a real exchange protocol: a full NASDAQ
-   ITCH day, 368 million messages, every symbol's book, 76 ns a message on one core, and
+   ITCH day, 368 million messages, every symbol's book, 70 ns a message on one core, and
    on a complete day any slip shows up as an order reference the handler has never seen:
    there were none. Then a venue simulator publishes that over MoldUDP64 on two multicast
    lines with packet loss, my client arbitrates and recovers gaps, and sends OUCH orders;
@@ -66,8 +66,9 @@ Most messages are adds (45%) and deletes (43%). A delete carries only the order 
 so it is a hash lookup in a table of up to 1.7 M live orders (64 MB): a cache miss, and a
 TLB miss on 4 KB pages. The ladder update after it is cheap because the level is almost
 always within a few entries of the best. So the levers were: 16-byte slots (four per line),
-huge pages for the table, and prefetching the slot of the message K ahead while processing
-the current one, which hides most of the miss: 103.5 → 76.3 ns per message on the full day.
+huge pages for the table (−8%), and prefetching the slot of the message K ahead while
+processing the current one, which hides most of the miss: 106.9 → 70.2 ns per message on
+the full day.
 (`itch/book.hpp`, `apps/cpeed_itch.cpp`)
 
 **How far ahead do you prefetch, and why?**
@@ -208,10 +209,11 @@ reports three layers: kernel receive timestamp → `send()` (~1.9 µs), packet i
 at the NIC needs hardware timestamps, which the code requests when the NIC has them.
 
 **What would you change for production?**
-Kernel-bypass networking (ef_vi / DPDK / OpenOnload) with hardware timestamps; binary
-feeds (SBE); `mmap`-backed journal; isolated cores with busy-polling and `_mm_pause`;
-multiple orders per side with replace messages; a low-latency order gateway (WebSocket or
-FIX order entry, user-data stream for fills) in place of REST polling.
+Kernel-bypass networking (ef_vi / DPDK / AF_XDP zero-copy) with NIC hardware timestamps;
+running on isolated, `nohz_full` cores (the pinning, spin loops and huge pages are in the
+code; the machine tuning is not); OUCH replace and cancel flows and multiple orders per
+side; an `mmap`-backed journal; on the crypto side, SBE feeds and WebSocket order entry in
+place of REST polling.
 
 **An order times out. What do you do?**
 Never resend blindly: the order may have executed. `cpeed_trader` saves the client order id
