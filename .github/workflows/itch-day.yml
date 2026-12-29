@@ -1,0 +1,49 @@
+name: itch-day
+# Replays a full NASDAQ TotalView-ITCH 5.0 trading day (NASDAQ's public sample file,
+# ~4.8 GB compressed) through cpeed_itch and publishes throughput, per-message latency
+# and the integrity checks. Manual, plus weekly so the numbers stay current.
+on:
+  workflow_dispatch:
+    inputs:
+      file:
+        description: File under https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/
+        default: 01302019.NASDAQ_ITCH50.gz
+  schedule:
+    - cron: "17 3 * * 0"
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FILE: ${{ inputs.file || '01302019.NASDAQ_ITCH50.gz' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev zlib1g-dev
+      - run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCPEED_NATIVE=ON && cmake --build build -j --target cpeed_itch
+      - name: Download the day
+        run: |
+          curl -fsSL --retry 3 -o day.gz "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/${FILE}"
+          ls -l day.gz
+      - name: Replay (decompression in a separate process, handler pinned to core 1)
+        run: |
+          {
+            echo "## Full NASDAQ day: ${FILE}"
+            echo '```'
+            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock \
+              --top AAPL,MSFT,AMZN,QQQ,TSLA --json day.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - name: Same day without software prefetch
+        run: |
+          {
+            echo "## Without prefetch"
+            echo '```'
+            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock --prefetch 0 --no-timing
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: itch-day
+          path: |
+            result.md
+            day.json
