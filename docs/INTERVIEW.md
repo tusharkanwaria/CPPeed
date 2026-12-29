@@ -6,24 +6,28 @@ Notes for presenting CPPeed on a CV and in interviews for low-latency / quant de
 
 **CPPeed: low-latency trading system (C++20)**, github.com/tusharkanwaria/CPPeed
 
-- Built a deterministic event-driven trading engine (L3 order book, OMS, pre-trade risk,
-  kill switch) with a ~50–70 ns mean market-data-to-decision path, allocation- and lock-free,
-  with strategies as template parameters for static dispatch.
-- Wrote a Binance market-data adapter from the socket up (TLS, HTTP/1.1, RFC 6455
-  WebSocket, exact decimal parsing) implementing snapshot + diff-depth synchronisation with
-  gap detection and resync; validated against a fault-injecting fake exchange.
-- Designed a paper exchange with order latency, queue-position fills, depth-walking taker
-  fills and maker/taker fees; an independent review found 3 optimistic-fill bugs, all fixed
-  with regression tests.
-- Backtests of recorded live sessions reproduce the live run bit for bit (same order hash
-  and PnL); parallel parameter sweeps with held-out validation process ~1.3 M messages/s
-  per core.
-- Built backtest validation into the tooling: walk-forward and hold-out modes, a null test
-  (on a random walk every strategy loses its costs), a planted-signal test, and a guard
-  against the candle-replay look-ahead bias (open → low → high → close ordering).
+- Wrote a NASDAQ TotalView-ITCH 5.0 feed handler that rebuilds the order books of all
+  8,713 symbols from a full trading day (368 M messages) at 13.1 M messages/s on one core,
+  p50 49 ns / p99 345 ns per message, with zero book inconsistencies; software prefetch of
+  hash-table slots cut the cost per message by 26%.
+- Built a tick-to-trade loop: MoldUDP64 multicast with A/B arbitration and retransmission
+  requests, full-market L3 books, and OUCH 4.2 orders over SoupBinTCP; ~1.9 µs from the
+  kernel's receive timestamp to the order's `send()`, ~450 ns of it in user space.
+- Compared spin (`recvmmsg`), epoll and io_uring receive paths with kernel timestamps;
+  implemented io_uring on raw system calls and halved its wake-up latency with
+  `DEFER_TASKRUN`.
+- Lock-free shared-memory market data (seqlock top-of-book table, broadcast ring with
+  overrun detection) and an asynchronous binary logger (~25 ns per call).
+- Measurement and correctness: TSC timing with coordinated-omission correction and
+  hardware counters; huge pages and `mlockall`; libFuzzer targets for every wire parser;
+  GCC/Clang CI with ASan, UBSan, TSan and clang-tidy.
+- Also: a deterministic trading engine (~45–70 ns market data to decision), a Binance
+  adapter and order gateway from the socket up, and a paper exchange with queue position,
+  whose backtests reproduce live sessions bit for bit.
 
-Pick the two or three bullets closest to the role. For pure dev roles lead with the engine
-and networking; for quant-dev roles lead with the paper exchange and validation.
+Pick the bullets closest to the role. For low-latency developer roles lead with ITCH, the
+tick-to-trade loop and the measurement; for quant-dev roles add the paper exchange and
+backtest validation.
 
 ## The two-minute walkthrough
 
@@ -46,10 +50,95 @@ and networking; for quant-dev roles lead with the paper exchange and validation.
    (execution status unknown) is resolved by looking the id up, never by resending. It's
    tested against a fake exchange that verifies signatures and injects rate limits,
    unknown statuses, partial fills and crashes mid-order."
-5. **What I'd do next.** "Kernel bypass and SBE binary feeds for latency; the WebSocket
-   user-data stream and order amendments for quoting strategies; multiple orders per side."
+5. **The NASDAQ path.** "I took the same ideas to a real exchange protocol: a full NASDAQ
+   ITCH day, 368 million messages, every symbol's book, 76 ns a message on one core, and
+   on a complete day any slip shows up as an order reference the handler has never seen:
+   there were none. Then a venue simulator publishes that over MoldUDP64 on two multicast
+   lines with packet loss, my client arbitrates and recovers gaps, and sends OUCH orders;
+   kernel receive timestamp to order out is about 2 µs on loopback."
+6. **What I'd do next.** "Kernel bypass (AF_XDP zero-copy or ef_vi) on a real NIC with
+   hardware timestamps, which is where the remaining microseconds are; then SBE feeds."
 
 ## Questions to expect, with answers grounded in the code
+
+**Walk me through your ITCH book. Where does the time go?**
+Most messages are adds (45%) and deletes (43%). A delete carries only the order reference,
+so it is a hash lookup in a table of up to 1.7 M live orders (64 MB): a cache miss, and a
+TLB miss on 4 KB pages. The ladder update after it is cheap because the level is almost
+always within a few entries of the best. So the levers were: 16-byte slots (four per line),
+huge pages for the table, and prefetching the slot of the message K ahead while processing
+the current one, which hides most of the miss: 103.5 → 76.3 ns per message on the full day.
+(`itch/book.hpp`, `apps/cpeed_itch.cpp`)
+
+**How far ahead do you prefetch, and why?**
+Far enough that the line arrives before it is needed: memory latency ~80–100 ns over ~50 ns
+per message means 2+ messages; measured, the gain flattens at 4–8 (97 → 56 ns on synthetic
+data), and further ahead adds nothing but risks evicting lines before use.
+
+**How do you know the books are right?**
+On a full day every execute, cancel, delete and replace must refer to an order already seen;
+there were 0 unknown references in 368 M messages, 0 over-executions, and every level agrees
+with the order table. The same code is checked against a map-based reference model on
+synthetic days fed in random chunk sizes, and fuzzed with a "levels equal the sum of their
+orders" invariant.
+
+**Why a sorted vector per side instead of `std::map` or a price-indexed array?**
+`std::map` is a pointer chase per level. A flat array indexed by price is what my crypto
+book uses, but ITCH prices span $0.0001 to $200,000 with orders far from the touch. A
+vector with the best level at the back makes the common case (near the touch) a scan of a
+few contiguous entries and an insert that moves a few bytes; binary search covers the rest.
+
+**What happens when line A drops a packet? Both lines?**
+Line B's copy fills it; the receiver delivers from the first copy of each sequence number
+and drops the other. If both lose it, later packets are held, and after the arbitration
+delay (50 µs) the receiver asks the retransmission server for exactly the missing range,
+re-asking every few ms until it arrives. Heartbeats carry the next sequence number, so a
+loss at the end of a burst is noticed too. (`mold/moldudp64.hpp`)
+
+**Spin vs epoll vs io_uring: what did you find?**
+Spinning on `recvmmsg`: wake-up p50 1.6 µs. epoll: ~12 µs, the cost of being scheduled back
+in. io_uring was slowest at first (32 µs): completions for socket receives are posted by
+task work that has to interrupt the thread. With `DEFER_TASKRUN` the polling thread
+produces them itself: 15 µs, still behind spinning for two sockets. io_uring wins on many
+fds and big batches, or with SQPOLL, not on one hot multicast socket.
+
+**How does your seqlock avoid undefined behaviour?**
+A naive seqlock copies the payload with plain loads while the writer stores: a data race,
+UB in C++. The payload is held as `std::atomic<uint64_t>` words accessed relaxed, with a
+release fence after the writer makes the sequence odd and an acquire fence before the
+reader rechecks it (Boehm's construction). TSan doesn't understand standalone fences, so
+under TSan the code switches to release stores / acquire loads, which are also correct.
+
+**Why a broadcast ring rather than an SPSC queue per consumer?**
+Market data is one producer, many readers, and the producer must never wait for a slow
+reader. Each slot stores the sequence written into it, so a reader can distinguish "not yet
+written" from "overwritten"; a lapped reader skips ahead and counts what it lost. Adding a
+reader costs the producer nothing.
+
+**How do you timestamp, and what can go wrong?**
+`rdtsc` (no syscall, ~20 cycles), fenced with `lfence`/`rdtscp` around timed regions,
+calibrated against `CLOCK_MONOTONIC_RAW`. It must be invariant (constant rate, ticking in
+C-states), which the program checks. In VMs the TSC can be offset per vCPU: my logger first
+printed negative times for records stamped on another core, so its clock now starts before
+the thread that uses it and differences are signed.
+
+**What is coordinated omission?**
+A closed-loop benchmark waits for each response before sending the next, so during a stall
+it stops sending and records one slow sample instead of the hundreds of requests that would
+have queued. The histogram back-fills those samples for fixed-rate tests
+(`record_corrected`), and the venue publishes on its own clock, so a slow client shows up.
+
+**What does your async logger cost and why is it fast?**
+~25 ns: no formatting, no allocation, no syscall on the hot path. It stores the format
+pointer, a TSC and the raw argument bytes in a fixed record in an SPSC ring; another thread
+formats. Strings must be literals or copied into a fixed `log::Str`. If the ring is full it
+drops and counts rather than blocking.
+
+**Why not kernel bypass?**
+It needs a NIC that supports it (Solarflare, Mellanox, or AF_XDP zero-copy drivers). On
+loopback or in a VM AF_XDP runs in copy mode and is slower than the socket path, so I would
+be publishing a misleading number. The receive path is isolated in `net/` for when there is
+hardware; the in-process part (~450 ns) is already a small share of tick-to-trade.
 
 **Why a single-threaded engine?**
 Tick-to-trade is then one function-call chain with zero cross-core hops (~50–100 ns each on
@@ -113,8 +202,10 @@ which is what happens to slow market makers.
 
 **Tick-to-trade vs round trip?**
 Tick-to-trade is internal reaction time: the triggering packet in at the NIC to our order out
-at the NIC. Round trip is order out to ack back, dominated by the exchange. This project's
-latency numbers are in-process; real tick-to-trade needs NIC hardware timestamps.
+at the NIC. Round trip is order out to ack back, dominated by the exchange. `cpeed_t2t`
+reports three layers: kernel receive timestamp → `send()` (~1.9 µs), packet in user space →
+`send()` (~450 ns), and the venue's wire-to-wire view on the host (~6 µs). Real tick-to-trade
+at the NIC needs hardware timestamps, which the code requests when the NIC has them.
 
 **What would you change for production?**
 Kernel-bypass networking (ef_vi / DPDK / OpenOnload) with hardware timestamps; binary
@@ -143,5 +234,6 @@ its own safety rails.
 ## Be ready to say what it is not
 
 It has not traded real money yet (the trader runs on testnet first). Speed numbers are
-from a cloud VM, in-process. The strategies included are examples that exercise the engine,
+from cloud VMs (no isolated cores, hardware counters hidden); tick-to-trade is over
+loopback, not a NIC; there is no kernel bypass. The strategies included are examples that exercise the engine,
 not a claim of profit. Saying this plainly reads as competence in these interviews.

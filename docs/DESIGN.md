@@ -192,4 +192,86 @@ marketable limit IOC order at a time instead of resting quotes, and correctness 
 | `live_integration.py` against a fake Binance (TLS) | the real binary end to end, failure injection, 451 handling, certificate rejection |
 | `test_trading.cpp` | request signing (Binance's documented vector), response parsers, the rebalancing planner, fee accounting, state file |
 | `trader_integration.py` against a fake Binance REST API | `cpeed_trader` end to end across restarts: signature and filter checks, 429, `-1007` with and without execution, crash mid-order, partial fills, every halt, live-mode guards; state reconciled with the exchange after each step |
-| CI: plain, ASan+UBSan, TSan | memory and thread safety |
+| CI: GCC and Clang; plain, ASan+UBSan, TSan; clang-tidy | memory and thread safety, static checks |
+| ITCH books vs a reference model, synthetic days in random-sized chunks; a full NASDAQ day | the feed handler, framing across reads, every message type |
+| MoldUDP64 arbitration with loss, reordering, duplicates and a retransmission server | exactly once, in order |
+| `t2t_integration.py`: venue + client + shared-memory reader, three receive modes | the NASDAQ path end to end |
+| libFuzzer targets with invariant checks | parsers survive any bytes; books stay consistent |
+
+## 9. NASDAQ ITCH 5.0 feed handler (`itch/`)
+
+**Decoding.** `messages.hpp` defines all 23 message types with offsets from the NASDAQ
+specification; fields are read straight from the receive buffer with unaligned big-endian
+loads (`sys/endian.hpp`: `memcpy` + `bswap`, one instruction each). `dispatch()` is one
+switch on the type byte; a handler declares `on(const M&)` for the messages it needs and
+`if constexpr (requires { h.on(m); })` turns the rest into nothing, so a handler that only
+tracks trades never decodes an add. Short messages are rejected before any field is read;
+longer ones are accepted (NASDAQ may append fields).
+
+**Books for the whole market** (`book.hpp`). ITCH executes, cancels, deletes and replaces
+carry only the order reference, so the handler keeps every live order: an open-addressing
+table of 16-byte slots (reference, side and locate packed into one 64-bit key; price;
+open shares), linear probing, backward-shift deletion, load factor ≤ 0.5, allocated on huge
+pages and sized for a full day before trading starts. Books are an array indexed by the
+16-bit stock locate. Each side is a vector of `{price, orders, shares}` sorted with the best
+level last: a short scan from the back finds almost every level, far levels use binary
+search. The handler reports top-of-book changes and executions to a listener that is a
+template parameter (a no-op by default, compiled away).
+
+**Replay** (`apps/cpeed_itch.cpp`). Raw files are `mmap`ped; `.gz` files and stdin stream
+through a 16 MB buffer, carrying a frame split across reads to the next one. While message
+n is processed, the loop reads message n+K's order reference and prefetches its table slot.
+One TSC read per message gives a per-message latency distribution at ~1 cycle of overhead.
+
+## 10. Market data transport (`mold/`, `net/`)
+
+MoldUDP64 packets carry a session, the sequence number of their first message and a count;
+messages are numbered implicitly. `mold::Receiver` takes packets from any line: a packet
+entirely below the next expected sequence is a duplicate; one that starts above it is held
+(up to `max_pending` packets) and opens a gap; one that covers the next expected sequence is
+delivered from that point and then drains held packets. A gap that survives the
+arbitration delay (default 50 µs: time for line B to deliver what line A lost) becomes a
+request to the retransmission server, repeated every `retry_ns` while it lasts. Heartbeats
+and end-of-session packets carry the sender's next sequence number, which exposes losses at
+the end of a burst.
+
+Sockets (`net/udp.hpp`): multicast join on a chosen interface, `SO_RCVBUFFORCE` when
+permitted, `SO_BUSY_POLL`, `SO_TIMESTAMPING` for software and hardware receive timestamps,
+`recvmmsg` with per-packet timestamps and source addresses in preallocated buffers. Three
+receive loops: spinning on non-blocking sockets, `epoll_wait` (`net/epoll.hpp`, function
+pointer + context per fd), and io_uring (`net/uring.hpp`, raw `io_uring_setup`/`enter`, rings
+mapped once, `recvmsg` operations kept in flight per socket, `DEFER_TASKRUN` so completions
+are produced when the polling thread asks).
+
+## 11. Order entry (`ouch/`)
+
+SoupBinTCP (`soupbintcp.hpp`): packets are length(2) + type(1) + payload; `Framer` reads
+straight into its buffer and hands out complete packets in place, compacting only when
+needed. Login request/accepted encode the fixed-width ASCII fields; both sides heartbeat
+after 1 s of silence. OUCH 4.2 (`ouch42.hpp`): Enter Order (49 bytes) and Cancel (19) in;
+System Event, Accepted (66), Executed (40), Canceled (28) and Rejected (24) out, each with a
+nanosecond timestamp. TCP sockets disable Nagle and re-arm `TCP_QUICKACK` after reads.
+
+The client encodes the sequence number of the ITCH message that triggered an order in its
+14-character token, so the venue can match every order to the packet that caused it and
+measure tick-to-trade wire to wire without sharing clocks or state with the client.
+
+## 12. Shared memory and logging (`ipc/`, `log/`)
+
+`Seqlock<T>`: the writer makes the sequence odd, writes the payload, makes it even; readers
+copy and retry if the sequence changed or was odd. The payload is stored as relaxed atomic
+64-bit words between release/acquire fences (Boehm 2012), so concurrent reads are not data
+races in the C++ memory model; under ThreadSanitizer, which does not model standalone
+fences, the same code uses release stores and acquire loads instead.
+
+`BroadcastRing<T, N>`: one producer, any number of readers, each with its own cursor. Each
+slot records the sequence number written into it, so a reader can tell "not written yet"
+from "overwritten": a lapped reader skips ahead and counts what it lost; the producer never
+waits. `MarketShm` puts a ring of book updates and a seqlock top-of-book table per locate in
+POSIX shared memory; `cpeed_t2t --shm` writes it and `cpeed_md_reader` reads it.
+
+`log::AsyncLogger`: `CPEED_LOG(logger, "fmt", args...)` packs the format pointer, a TSC and
+the raw arguments (trivially copyable; `log::Str` copies short strings) into a 120-byte
+record in an SPSC ring; a background thread formats with `printf`. A full ring drops and
+counts rather than blocking. The macro checks at compile time that the number of
+conversions matches the number of arguments.

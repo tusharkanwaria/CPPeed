@@ -1,30 +1,38 @@
 # Benchmarks
 
-`./build/cpeed_bench` prints this table. Machine: shared cloud VM, 2 vCPU Intel Xeon @ 2.1 GHz,
-GCC 13, `-O2`, no core isolation or frequency pinning. Absolute numbers on a tuned box
-(isolated cores, `performance` governor, `-O3 -march=native`) will be lower and much steadier.
+`./build/cpeed_bench` prints this table. Machine: shared cloud VM, 2 vCPU Intel Xeon @ 2.3 GHz,
+GCC 13, `-O3` (CMake Release), no core isolation or frequency pinning; the PMU is hidden, so
+hardware counters print "n/a". Absolute numbers on a tuned box (isolated cores,
+`performance` governor) will be lower and much steadier. The full NASDAQ-day replay, the
+tick-to-trade loop and the optimisation log are in [LATENCY.md](LATENCY.md).
 
 | Benchmark | Result | Notes |
 |---|---|---|
-| Order book add/cancel (L3, ~2k live orders) | 13–16 ns/op | hash table + flat price ladder, no allocation |
-| Engine: market data event → decision (mean) | 51–70 ns/event | book update + strategy + risk + OMS (market maker) |
-| Engine per event, distribution | p50 ~95 ns, p99 ~270 ns, p99.9 ~450 ns | per-call timing, includes ~20 ns timer cost |
-| Binance depth JSON parse (20 levels) | ~950 ns/msg | allocation-free pull parser, exact decimals |
-| Decimal string → integer ticks | ~16 ns | no floating point |
-| Binance message → book sync → engine → paper exchange | ~0.78 µs/msg | ≈1.3 M msgs/s per core (backtest speed) |
-| SPSC queue throughput (2 threads) | 130–240 M msgs/s | cached head/tail, 64-byte separated |
-| SPSC round trip between threads | p50 ~500–700 ns | two cross-core cache-line transfers |
+| Order book add/cancel (L3, ~2k live orders) | 11.6 ns/op | hash table + flat price ladder, no allocation |
+| ITCH 5.0 parse + full-market book, no prefetch | 73.5 ns/msg (13.6 M msgs/s) | synthetic day, 3 M messages, 2,000 symbols, 64 MB order table |
+| ITCH 5.0 parse + full-market book, prefetch 8 ahead | 48.2 ns/msg (20.8 M msgs/s) | same |
+| Engine: market data event → decision | 43 ns/event | book update + strategy + risk + OMS (market maker) |
+| Engine per event, distribution | p50 77, p90 195, p99 362, p99.9 501, p99.99 16,028 ns | fenced TSC per call; includes ~18 ns of timer cost |
+| Binance depth JSON parse (20 levels) | 813 ns/msg | allocation-free pull parser, exact decimals |
+| Decimal string → integer ticks | 17.7 ns | no floating point |
+| Binance message → engine → paper fill | 0.74 µs/msg | 1.36 M msgs/s per core: backtest speed |
+| SPSC queue throughput (2 threads) | 426 M msgs/s | cached head/tail, 64-byte separated |
+| SPSC round trip between threads | p50 473, p99 612, p99.9 1,503 ns | two cache-line transfers; includes timer cost |
+| Seqlock store / load (32-byte top of book) | 1.5 / 1.4 ns | uncontended, same core |
+| Broadcast ring publish (32-byte update) | 2.9 ns | producer never waits for readers |
+| Async logger call (4 args incl. a string) | p50 43, p99 188 ns | includes ~18 ns of timer cost; formatting on another thread |
 
-Ranges are across three runs. On this VM the noise is mostly the hypervisor.
+The p99.99 tails (~16 µs) are the hypervisor and the scheduler: on this VM nothing is isolated.
 
 ## How each number is measured
 
 - **Means** (`best_mean_ns`): time a loop of N operations, best of 5 repetitions. The best
   run is the one least disturbed by the scheduler, which is the right estimate of the code's
   own cost.
-- **Distributions** time every call with `steady_clock` into a log-linear histogram
-  (`metrics.hpp`, ~6% resolution). The ~20 ns cost of reading the clock is included, so
-  p50 here is higher than the mean above.
+- **Distributions** time every call with fenced TSC reads (`sys/tsc.hpp`) into a
+  log-linear histogram of raw ticks (`metrics.hpp`, ~6% resolution), converted to
+  nanoseconds at report time. The ~18 ns cost of the fenced reads is included, so p50 here
+  is higher than the mean above.
 - **Engine input** is a 300,000-step simulator session (adds, cancels, executions across 4
   instruments) captured once and replayed into a fresh engine, so the strategy, risk checks
   and OMS all do real work.

@@ -27,9 +27,20 @@ public:
         if (sqpoll) {
             p.flags |= IORING_SETUP_SQPOLL;
             p.sq_thread_idle = sqpoll_idle_ms;
+        } else {
+            // Completions are produced when this thread asks for them (io_uring_enter with
+            // GETEVENTS) instead of by interrupting it with task work: the right model for
+            // one thread that polls the ring in a loop (kernel 6.1+; older kernels fall
+            // back to the default below).
+            p.flags |= IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
         }
         fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entries, &p));
+        if (fd_ < 0 && !sqpoll) {
+            p = io_uring_params{};
+            fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entries, &p));
+        }
         if (fd_ < 0) return false;
+        defer_taskrun_ = p.flags & IORING_SETUP_DEFER_TASKRUN;
         sqpoll_ = sqpoll;
         sq_size_ = p.sq_off.array + p.sq_entries * sizeof(unsigned);
         cq_size_ = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
@@ -60,6 +71,7 @@ public:
     }
 
     bool ok() const { return fd_ >= 0; }
+    bool deferred_task_run() const { return defer_taskrun_; }
 
     // Next free submission entry, zeroed; nullptr if the ring is full.
     io_uring_sqe* get_sqe() {
@@ -90,7 +102,7 @@ public:
             ++local_head_;
         }
         __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
-        unsigned flags = wait_nr ? IORING_ENTER_GETEVENTS : 0;
+        unsigned flags = wait_nr || defer_taskrun_ ? IORING_ENTER_GETEVENTS : 0;
         if (sqpoll_) {
             if (__atomic_load_n(sq_flags_, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) flags |= IORING_ENTER_SQ_WAKEUP;
             else if (!wait_nr) return static_cast<int>(n);
@@ -126,7 +138,7 @@ private:
     }
 
     int fd_{-1};
-    bool sqpoll_{false};
+    bool sqpoll_{false}, defer_taskrun_{false};
     void *sq_ptr_{nullptr}, *cq_ptr_{nullptr};
     std::size_t sq_size_{}, cq_size_{}, sqes_size_{};
     io_uring_sqe* sqes_{nullptr};

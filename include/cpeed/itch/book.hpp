@@ -15,6 +15,7 @@
 //    the level, and inserting or erasing there moves few bytes. Far levels fall back to
 //    binary search.
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -222,6 +223,7 @@ struct BookStats {
     std::uint64_t over_execution{};   // executed/cancelled more than the open quantity
     std::uint64_t missing_level{};    // book/order table disagreement (must stay 0)
     std::uint64_t crossed_updates{};  // top-of-book changes that left the book crossed
+    std::array<std::uint32_t, 24> crossed_by_hour{};  // when (ITCH time) they happened
     std::uint64_t top_changes{};
     std::uint32_t symbols{};
 };
@@ -357,7 +359,10 @@ private:
 
     void top_changed(std::uint16_t loc, const Book& b, std::uint64_t ts) {
         ++stats_.top_changes;
-        if (b.crossed()) ++stats_.crossed_updates;
+        if (b.crossed()) [[unlikely]] {
+            ++stats_.crossed_updates;
+            ++stats_.crossed_by_hour[(ts / 3'600'000'000'000ull) % 24];
+        }
         listener_.on_top(loc, b, ts);
     }
 

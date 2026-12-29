@@ -11,6 +11,9 @@
 #include <vector>
 #include "cpeed/binance/driver.hpp"
 #include "cpeed/engine.hpp"
+#include "cpeed/ipc/broadcast_ring.hpp"
+#include "cpeed/ipc/seqlock.hpp"
+#include "cpeed/log/async_logger.hpp"
 #include "cpeed/itch/book.hpp"
 #include "cpeed/itch/parser.hpp"
 #include "cpeed/itch/synthetic.hpp"
@@ -289,6 +292,49 @@ void bench_itch() {
     }
 }
 
+void bench_ipc_and_logging() {
+    struct Top {
+        std::uint64_t ts;
+        std::uint32_t bid, ask;
+        std::uint64_t bid_qty, ask_qty;
+    };
+    constexpr std::size_t kN = 2'000'000;
+    auto lock = std::make_unique<ipc::Seqlock<Top>>();
+    const double store = best_mean_ns(kN, [&] {
+        for (std::size_t k = 0; k < kN; ++k) lock->store({k, 1, 2, 3, 4});
+    });
+    Top t{};
+    const double load = best_mean_ns(kN, [&] {
+        std::uint64_t sum = 0;
+        for (std::size_t k = 0; k < kN; ++k) sum += lock->load().ts;
+        g_sink = sum;
+    });
+    (void)t;
+    add("Seqlock store / load (32-byte top of book)", fmt("%.1f / %.1f ns", store, load), "uncontended, same core");
+    auto ring = std::make_unique<ipc::BroadcastRing<Top, 1u << 16>>();
+    const double pub = best_mean_ns(kN, [&] {
+        for (std::size_t k = 0; k < kN; ++k) ring->publish({k, 1, 2, 3, 4});
+    });
+    add("Broadcast ring publish (32-byte update)", fmt("%.1f ns", pub), "producer never waits for readers");
+    // Async logger: cost on the calling thread while the background thread drains.
+    std::FILE* devnull = std::fopen("/dev/null", "w");
+    {
+        log::AsyncLogger lg(devnull);
+        constexpr int kLogs = 200'000;
+        LatencyHistogram h;
+        for (int k = 0; k < kLogs; ++k) {
+            const std::uint64_t t0 = sys::rdtsc_begin();
+            CPEED_LOG(lg, "order %d px %u qty %llu sym %s", k, 1'654'500u, 100ull, log::Str("AAPL"));
+            h.record(sys::rdtsc_end() - t0);
+            if ((k & 1023) == 0) std::this_thread::sleep_for(std::chrono::microseconds(200));  // let it drain
+        }
+        lg.stop();
+        add("Async logger call (4 args incl. a string)", h.summary(g_clock.ticks_per_ns()),
+            fmt("hot path only; formatting on another thread; %.0f dropped", static_cast<double>(lg.dropped())));
+    }
+    std::fclose(devnull);
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +346,7 @@ int main() {
     bench_engine();
     bench_binance();
     bench_spsc();
+    bench_ipc_and_logging();
     std::printf("| Benchmark | Result | Notes |\n|---|---|---|\n");
     for (const auto& r : g_rows) std::printf("| %s | %s | %s |\n", r.name.c_str(), r.result.c_str(), r.note.c_str());
     return 0;

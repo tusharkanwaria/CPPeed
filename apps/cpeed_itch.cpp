@@ -408,6 +408,13 @@ int main(int argc, char** argv) {
                 commas(st.unknown_ref).c_str(), commas(st.duplicate_ref).c_str(), commas(st.over_execution).c_str(),
                 commas(st.missing_level).c_str(), commas(st.crossed_updates).c_str(), commas(st.top_changes).c_str(),
                 commas(run.truncated).c_str(), commas(run.unknown).c_str());
+    if (st.crossed_updates) {
+        std::printf("crossed top-of-book updates by hour (ITCH time):");
+        for (int h = 0; h < 24; ++h)
+            if (st.crossed_by_hour[static_cast<std::size_t>(h)])
+                std::printf(" %02d:00 %u", h, st.crossed_by_hour[static_cast<std::size_t>(h)]);
+        std::printf("\n");
+    }
     std::printf("message types:");
     for (int t = 0; t < 256; ++t)
         if (run.by_type[static_cast<std::size_t>(t)])
