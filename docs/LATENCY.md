@@ -345,6 +345,12 @@ prefetch, classed it as pure, and deleted every call to it: there were no prefet
 instructions left in the binary. The prefetch helpers are now `[[gnu::always_inline]]`,
 and `objdump | grep prefetch` is part of checking the build.
 
+On the real NASDAQ day (30 Jan 2019, 368 M messages, GitHub runner with an AMD EPYC 7763)
+the gain is smaller: 70.2 → 68.6 ns/msg (14.3 → 14.6 M msgs/s), about the size of the
+difference between two runners. The full day's cost is dominated by order-table misses,
+which the first-stage prefetch already covered; the second stage helps most when many
+symbols' books compete for cache, as in the synthetic day.
+
 ### Order book
 
 **Sparse books 3.1×, dense 7%.** When the best level emptied, the next best was found by
