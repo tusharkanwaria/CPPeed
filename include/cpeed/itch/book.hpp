@@ -44,6 +44,9 @@ public:
 
     bool empty() const { return levels_.empty(); }
     std::size_t depth() const { return levels_.size(); }
+    [[gnu::always_inline]] void prefetch_top() const {
+        if (!levels_.empty()) __builtin_prefetch(&levels_.back(), 1, 3);
+    }
     const Level& best() const { return levels_.back(); }
     const Level& level(std::size_t k) const { return levels_[levels_.size() - 1 - k]; }  // k = 0: best
     void reserve(std::size_t n) { levels_.reserve(n); }
@@ -138,7 +141,7 @@ public:
         }
     }
 
-    void prefetch(std::uint64_t ref) const { __builtin_prefetch(&slots_[home(ref + 1)], 1, 3); }
+    [[gnu::always_inline]] void prefetch(std::uint64_t ref) const { __builtin_prefetch(&slots_[home(ref + 1)], 1, 3); }
 
     // False if the reference is already live or does not fit in 47 bits.
     bool insert(std::uint64_t ref, std::uint16_t locate, bool sell, std::uint32_t price, std::uint32_t shares) {
@@ -235,6 +238,14 @@ struct NoListener {
 
 // The ITCH handler that maintains the books. `Listener` sees top-of-book changes and
 // executions (a strategy, a shared-memory publisher); the default compiles away.
+// 1: the message carries an order reference at offset 11; 2: also a new one at 19 (U).
+inline constexpr std::array<std::uint8_t, 256> kPrefetchKind = [] {
+    std::array<std::uint8_t, 256> k{};
+    k['A'] = k['F'] = k['D'] = k['X'] = k['E'] = k['C'] = 1;
+    k['U'] = 2;
+    return k;
+}();
+
 template <class Listener = NoListener>
 class MarketBooks {
 public:
@@ -296,7 +307,34 @@ public:
         if (m.shares) print(m.locate, m.price, m.shares, ' ', m.timestamp);
     }
 
-    void prefetch(std::uint64_t ref) const { orders_.prefetch(ref); }
+    [[gnu::always_inline]] void prefetch(std::uint64_t ref) const { orders_.prefetch(ref); }
+
+    // Everything a message will touch, issued a few messages ahead: its order-table slot
+    // (for a replace, the new reference's slot too) and its book. The reference sits at
+    // offset 11 in A/F/E/C/X/D/U; the stock locate at offset 1 in every message. Which
+    // types carry a reference is a table lookup, not a chain of compares: message types
+    // arrive in no predictable order, and a mispredicted branch here costs more than the
+    // prefetch saves.
+    //
+    // always_inline is required, not a hint: a function whose only effect is a prefetch
+    // looks pure to GCC, which then deletes calls to it whose result is unused (it did:
+    // the prefetches silently vanished, see docs/LATENCY.md). Inlined, the builtin stays.
+    [[gnu::always_inline]] void prefetch_message(const std::byte* m, std::size_t len) const {
+        const std::uint8_t kind = kPrefetchKind[static_cast<unsigned char>(m[0])];
+        if (kind && len >= 19) orders_.prefetch(sys::load_be64(m + 11));
+        if (kind == 2 && len >= 27) orders_.prefetch(sys::load_be64(m + 19));
+        __builtin_prefetch(&books_[sys::load_be16(m + 1)], 0, 3);
+    }
+
+    // Second stage, closer to the message (its book is in cache by now): the best level
+    // of each side, where almost every add, cancel and execution lands.
+    [[gnu::always_inline]] void prefetch_levels(const std::byte* m, std::size_t len) const {
+        if (len < 3) [[unlikely]]
+            return;
+        const Book& b = books_[sys::load_be16(m + 1)];
+        b.bids.prefetch_top();
+        b.asks.prefetch_top();
+    }
 
     const Book& book(std::uint16_t locate) const { return books_[locate]; }
     std::uint16_t locate_of(std::string_view sym) const {

@@ -123,4 +123,10 @@ private:
     std::uint64_t base_ticks_{0}, base_ns_{0};
 };
 
+// One calibrated clock per process, for code that converts ticks now and then (stats).
+inline const TscClock& tsc_clock() {
+    static const TscClock clock(10);
+    return clock;
+}
+
 }  // namespace cpeed::sys

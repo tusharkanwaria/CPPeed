@@ -265,3 +265,157 @@ them, wake-up and tick-to-trade can be measured from the wire instead of from th
 - **Hardware counters on the published numbers**: hidden by both hypervisors; run
   `cpeed_itch` on bare metal to get IPC and misses per message.
 - **FPGA or NIC-side parsing**: out of scope for a software project.
+
+## 7. Every hot-path component, before and after
+
+A pass over each component on the path from bytes in to order out: the feed handlers,
+the order book, the OMS and order encoding, pre-trade risk and the engine that ties them
+together. Each change had to pass three checks before it stayed:
+
+- **It is faster on two measures.** `cpeed_hotpath` runs one fixed workload per
+  component; `scripts/compare_hotpath.py` runs the old and new builds alternately, seven
+  times each, and reports the median (so both see the same host noise).
+  `scripts/count_instructions.sh` counts instructions per operation with Callgrind around
+  the measured loop only, which is deterministic where timing is not.
+- **It gives the same answers.** The code it replaced is kept verbatim in
+  `tests/reference/*_v1.hpp`; `tests/test_equivalence.cpp` compares old and new on
+  millions of random, mutated and edge-case inputs, and `fuzz/fuzz_binance_json.cpp` does
+  the same under libFuzzer.
+- **The system decides the same.** `scripts/same_decisions.sh` builds `tools/decisions.cpp`
+  against the old and new trees: order hashes, PnL and counters from five full simulated
+  sessions, all five strategies through the Binance adapter, and full-market ITCH books
+  must be identical. They are.
+
+Results (2-vCPU Intel Xeon VM, GCC 13 -O3, median of 7 alternating runs; p99 includes
+~20 ns of timer cost; instructions from Callgrind):
+
+| Component | Before: mean, p99 | After: mean, p99 | Instructions before → after |
+|---|---|---|---|
+| Binance depth JSON, 20 levels | 1,363 ns, 1,524 ns | **374 ns**, 427 ns | 22,857 → 6,992 |
+| Binance trade JSON | 162 ns, 229 ns | **53 ns**, 103 ns | 3,546 → 1,153 |
+| Decimal string to integer ("97123.45000000") | 17.4 ns | **7.0 ns** | 310 → 133 |
+| Binary feed: decode + A/B arbitration (per packet) | 3.3 ns, 65 ns | **2.1 ns**, 21 ns | 49 → 31 |
+| ITCH 5.0 into full-market books (synthetic day) | 63.5 ns, 350 ns | **56.1 ns**, 305 ns | 228 → 268 |
+| Order book add/cancel, ~2k orders near the touch | 16.5 ns, 183 ns | **15.4 ns**, 145 ns | 76 → 89 |
+| Order book, sparse (best level empties, next far away) | 74.3 ns, 350 ns | **23.7 ns**, 137 ns | 500 → 109 |
+| OMS: open + ack + fill or cancel (one order's life) | 7.3 ns | 7.3 ns | 121 → 121 |
+| Order encode: OUCH Enter Order in its SoupBinTCP frame | 9.5 ns | **5.2 ns** | |
+| Pre-trade risk check | 8.3 ns, 61 ns | **6.8 ns**, 69 ns | 40 → 98 |
+| Engine: market data event → decision | 68.5 ns, 427 ns | **53.2 ns**, 366 ns | 533 → 462 |
+| Binance message → book sync → engine → paper fill | 1,591 ns, 2,194 ns | **683 ns**, 1,097 ns | 18,108 → 6,830 |
+
+### Feed handlers
+
+**Binance JSON: 3.6× (depth), 3.1× (trade).** The general pull parser checked bounds and
+whitespace at every character, walked the payload twice (once to find where the
+combined-stream envelope's `data` ends, once to parse it) and converted numbers digit by
+digit. Now:
+
+- *Exact-layout parsers.* Binance sends each message type with the same keys in the same
+  order and no whitespace, so `parse_depth_update_exact` / `parse_trade_exact` match that
+  layout in one pass of literal compares. Anything else (a new field, whitespace, other
+  key order, any malformed input) returns "not this layout" before touching state and the
+  general parser decides, so every input gets the answer it always got.
+- *The envelope is not skipped any more.* `Driver::fast_message` takes the payload as
+  everything between `"data":` and the final `}` and confirms it by parsing it exactly to
+  its end; otherwise the original path runs.
+- *Numbers with SWAR.* Binance prints every price and quantity as digits, a dot and eight
+  decimals. One 8-byte load finds the dot (the first non-digit byte, found with a
+  bit trick and `tzcnt`) and holds the integer digits; a second holds the decimals; each
+  becomes a number with three multiplies. Closing quotes are found eight bytes at a time.
+- *No divide per number.* Converting to ticks and lots divided by the tick and step
+  sizes (twice: `%` and `/`), and a 64-bit divide is ~25-40 cycles. `ExactDivider`
+  precomputes ⌈2⁶⁴/d⌉ once per symbol; the quotient is the high half of one multiply, off
+  by at most one, fixed with one multiply-compare.
+- *Found on the way:* the original decimal parser computed `whole * 1e8 + frac` in signed
+  64-bit and overflowed (undefined behaviour) for 92233720368.54775808 and above. The
+  differential test caught it the first time it ran; the new parser rejects those values.
+
+**Binary feed: 1.6×.** The sequence number is read straight from the wire before the
+message is decoded: with two lines, half of all packets are the losing copy and are now
+dropped after one 8-byte load. An in-order packet is delivered directly instead of being
+copied into the reorder window and read back.
+
+**ITCH: −12% (−14% in `cpeed_itch`).** The prefetch now covers everything a message will
+touch, in two stages: eight messages ahead, the order slot (both slots for a replace, whose
+new reference is a second random probe) and the book; two messages ahead, when the book
+itself is in cache, the best level of each side. One finding worth knowing: the first
+version made things slower (62 → 93 ns). GCC saw a function whose only effect was a
+prefetch, classed it as pure, and deleted every call to it: there were no prefetch
+instructions left in the binary. The prefetch helpers are now `[[gnu::always_inline]]`,
+and `objdump | grep prefetch` is part of checking the build.
+
+### Order book
+
+**Sparse books 3.1×, dense 7%.** When the best level emptied, the next best was found by
+walking the price ladder one level at a time; in a thin book that is hundreds of loads
+(max 1 ms in the old run). A bitmap of non-empty levels per side (4,096 bits) now finds it
+with a few word reads and `lzcnt`/`tzcnt`. Order slots shrank from 32 to 16 bytes (quantity,
+level, side and generation packed in one word), halving the table to 1 MB. The book also
+keeps a `top_version` that changes whenever the best price or the size at it changes,
+which the engine uses below.
+
+Tried and reverted: a locality-preserving hash (consecutive order ids in neighbouring
+slots). Ids live for different lengths of time, so after a while live ids collide in long
+runs; linear probing degraded and the dense case went from 13 to 20 ns. The Fibonacci hash
+stayed.
+
+### OMS and order encoding
+
+The OMS was already a direct array index by the slot encoded in the client order id: one
+order's whole life (open, ack, fill or cancel) is 7 ns including the benchmark's own event
+construction, about 2 ns per operation, with no hashing or allocation. Nothing there was
+worth changing. What sits next to it on the way out was: `cpeed_t2t` now sends orders
+from a pre-built frame per symbol (`ouch::EnterOrderTemplate`): the SoupBinTCP header and
+every fixed OUCH field are encoded once, and an order writes only its token, shares and
+price into bytes that are already ready for `send()`: 9.5 → 5.2 ns.
+
+### Pre-trade risk
+
+**1.2× faster while executing 2.5× more instructions.** The check used to test each limit
+in turn and return at the first failure, and computed the notional limit with a divide.
+Now every limit is evaluated, combined with bitwise OR and one branch; the buy/sell
+dependent comparisons become conditional moves, and the notional check multiplies with an
+overflow test. A version that kept the early returns and only removed the divide ran 42
+instructions in 8.8 ns; the branchless one runs 98 in 6.8 ns, because the early-return
+version's side-dependent branches mispredict when buys and sells alternate. Only a
+rejected order works out which limit it broke, in the original priority order, so the
+answer is the same (checked against the old code on a million orders that hit every
+outcome).
+
+### Engine
+
+**1.3×.** Four changes, none visible from outside:
+
+- *PnL is kept incrementally.* The kill-switch check on every event summed PnL over every
+  instrument; each instrument's term is now refreshed only when its mid, position, cash or
+  fees change, and the check is O(1). (`pnl_recomputed()` and a test keep it honest.)
+- *Our own orders' visibility is cached.* Every event looked both our orders up in the
+  order table to see what the public book shows of them; now that happens only after
+  something that can change it (an event for our order id, an execution report, a reset).
+- *The strategy's view is built once per event* and shared by `on_book` and `quote`; a
+  strategy that declares `kIgnoresOnBook` skips it entirely.
+- *Quotes are reused while the top of the book is unchanged.* A strategy that declares
+  `kQuoteFromTopOfBook` (the market maker) gets its last answer back when the book's
+  `top_version`, our position and our visible orders are as they were, except when our
+  own order is the whole best level (the strategy then looks one level deeper). In the
+  benchmark half of all market data events lands behind the best level and reuses the
+  answer.
+
+### The whole Binance path
+
+**2.3×: 1.59 µs → 0.68 µs per message**, from the parser work plus the book sync no longer
+calling `malloc`: its per-price maps now take nodes from a pool owned by the book
+(`std::pmr`). One correction to earlier numbers: the benchmark used to publish 0.74 µs,
+but its REST snapshot was older than the first buffered update, so the book never synced
+and the engine never ran; the measured path was mostly buffering. The benchmark now syncs,
+and the decisions check above confirms orders flow.
+
+### What "lowest possible" means here
+
+These are the costs of the software on a general-purpose CPU, measured on a shared VM.
+On the same code, a tuned machine (section 5) removes most of the tail; kernel bypass
+(section 6) removes most of the remaining tick-to-trade, which is now dominated by the
+kernel (~1.5 µs of ~1.9 µs). Below that, firms move the parsing and the decision onto
+FPGAs or the NIC. The parts of this pipeline that remain in software are at a few to a few
+tens of nanoseconds each, and each number above says how it was measured.

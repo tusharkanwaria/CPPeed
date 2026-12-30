@@ -231,6 +231,7 @@ static void test_replay() {
     CHECK(n == live.engine.events);
     CHECK(hash.value == live.order_hash);
     CHECK(engine->pnl() == live.pnl);
+    CHECK(engine->pnl() == engine->pnl_recomputed());  // incremental PnL matches a full sum
     CHECK(live.killed);
     std::filesystem::remove(path);
 }

@@ -15,6 +15,16 @@ public:
     explicit JsonReader(std::string_view s) : s_(s) {}
 
     bool ok() const { return !err_; }
+
+    // Raw access for specialised fast paths: the next unread character (after
+    // whitespace), the end of the text, and resuming after a value the caller consumed.
+    const char* cursor() {
+        ws();
+        return s_.data() + i_;
+    }
+    const char* begin() const { return s_.data(); }
+    const char* end() const { return s_.data() + s_.size(); }
+    void advance_to(const char* p) { i_ = static_cast<std::size_t>(p - s_.data()); }
     // Offset of the next unread character, after skipping whitespace.
     std::size_t position() {
         ws();

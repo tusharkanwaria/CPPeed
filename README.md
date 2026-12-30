@@ -49,7 +49,8 @@ How each number is measured, what was optimised and what was not:
 | **Logging** | Asynchronous binary logger: the hot path copies a format pointer, a TSC stamp and raw arguments into an SPSC ring (~25 ns); a background thread formats. Format/argument counts checked at compile time. |
 | **Memory** | Explicit (hugetlbfs) or transparent huge pages with 2 MB alignment, pre-faulting, `mlockall`, verified through `/proc/self/smaps`. |
 | **Measurement** | TSC clock (`lfence`/`rdtscp` fencing, invariant-TSC check, calibration against `CLOCK_MONOTONIC_RAW`), log-linear histograms in raw ticks with p99.99 and coordinated-omission correction, `perf_event_open` counters (IPC, cache/TLB/branch misses), and a machine report on every result. |
-| **Engine** | Event → L3 book → strategy → pre-trade risk → OMS in one call chain: **~45–70 ns/event**. No allocation, locks or virtual calls (strategies are template parameters). |
+| **Engine** | Event → L3 book → strategy → pre-trade risk → OMS in one call chain: **~50 ns/event**. No allocation, locks or virtual calls (strategies are template parameters); PnL kept incrementally; quotes reused while the top of the book is unchanged. |
+| **Order book** | L3 with a flat price ladder, a bitmap of non-empty levels (next best price in a few word reads), 16-byte order slots, a `top_version` for cheap change detection. |
 | **Binance gateway** | Signed REST (HMAC-SHA256), exchange filters, idempotent client order ids, crash recovery from an atomically written state file, unknown-status (`-1007`) resolution, rate limits, balance reconciliation, loss limits. |
 | **Paper exchange** | Fees, order latency, **queue-position model**, depth-walking taker fills, cancel/fill races. |
 | **Backtesting** | Recorded L2 sessions, historical trades and klines; parallel grids; walk-forward and hold-out evaluation; fill markouts. |
@@ -146,14 +147,19 @@ Method and full tables: [docs/LATENCY.md](docs/LATENCY.md) and [docs/BENCHMARKS.
 | Benchmark | Result |
 |---|---|
 | ITCH full NASDAQ day, one core (GitHub runner, AMD EPYC) | 14.3 M msgs/s; p50 49 ns, p99 345 ns per message |
-| ITCH synthetic day (VM) | 48 ns/msg with prefetch, 74 ns without |
-| Engine, market data event → decision (mean) | 43–70 ns |
-| Order book add/cancel (crypto engine) | ~12 ns |
+| ITCH synthetic day (VM) | 53 ns/msg with two-stage prefetch (62 before), 86 without |
+| Engine, market data event → decision (mean) | 53 ns (68 before) |
+| Order book add/cancel, dense / sparse book | 15 / 24 ns (16 / 74 before) |
+| Pre-trade risk check; OMS operation; order encode | 6.8 ns; ~2 ns; 5.2 ns |
+| Binance depth update, 20 levels: JSON to integers | 374 ns (1,363 before) |
+| Binance message → book sync → engine → paper fill | 0.68 µs (1.59 before) |
 | Tick-to-trade, kernel rx → order send() | p50 1.9 µs spin, 12.8 µs epoll |
 | Seqlock store / load; broadcast ring publish | 1.5 / 1.4 ns; 2.9 ns |
 | Async logger call | p50 ~25 ns after timer cost |
 | SPSC queue | 400 M msgs/s; round trip between threads p50 ~470 ns |
-| Binance message → book sync → engine → paper fill | ~0.74 µs (~1.35 M msgs/s backtest speed) |
+
+"Before" is the same benchmark on the previous version, run alternately on the same
+machine; every change is checked to give identical decisions (docs/LATENCY.md, section 7).
 
 Over the internet the engine is not the bottleneck: from India, Binance (AWS Tokyo) is
 ~70–100 ms away. The NASDAQ path exists to show what the same code does where
@@ -172,6 +178,10 @@ microseconds matter.
   async logger, UDP/epoll/io_uring/TCP sockets, huge-page buffers (`tests/test_lowlatency.cpp`).
 - Fuzzing (`fuzz/`): libFuzzer + ASan/UBSan on the ITCH handler (with a book invariant
   check), MoldUDP64, SoupBinTCP/OUCH and Binance JSON; one minute each in CI.
+- Equivalence (`tests/test_equivalence.cpp`): the optimised parsers, risk check and feed
+  handler against the code they replaced, kept verbatim in `tests/reference/`, on millions
+  of random, mutated and edge-case inputs; `scripts/same_decisions.sh` checks whole-system
+  decisions (order hashes, PnL) against any earlier commit.
 - CI: GCC and Clang, release, ASan/UBSan and TSan builds, clang-tidy.
 - Unit and model-based tests for the book, the feed synchronisation, the OMS, risk, the paper
   exchange and the backtester (`tests/*.cpp`), run under ASan/UBSan and TSan in CI.

@@ -184,9 +184,13 @@ void bench_engine() {
         fmt("fenced TSC per call; includes ~%.0f ns of timer cost", overhead));
 }
 
-std::string level(Price p, Qty q) {
-    return "[\"" + format_e8(p * 1'000'000) + "\",\"" + format_e8(q * 1000) + "\"]";
+// Binance prints every number with exactly eight decimals.
+std::string e8(std::int64_t v) {
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%lld.%08lld", static_cast<long long>(v / 100'000'000), static_cast<long long>(v % 100'000'000));
+    return buf;
 }
+std::string level(Price p, Qty q) { return "[\"" + e8(p * 1'000'000) + "\",\"" + e8(q * 1000) + "\"]"; }
 
 void bench_binance() {
     // A typical diff-depth message: 10 changed levels per side.
@@ -201,16 +205,24 @@ void bench_binance() {
     bn::DepthUpdate u;
     constexpr std::size_t kN = 200'000;
     const double parse = best_mean_ns(kN, [&] {
-        for (std::size_t k = 0; k < kN; ++k) bn::parse_depth_update(depth, sc, u);
+        for (std::size_t k = 0; k < kN; ++k) {
+            bn::parse_depth_update(depth, sc, u);
+            asm volatile("" ::: "memory");  // no hoisting the parse of an unchanging input
+        }
         g_sink = u.bids.size();
     });
-    add("Binance depth JSON parse (20 levels)", fmt("%.0f ns/msg", parse), "allocation-free pull parser, exact decimals");
+    add("Binance depth JSON parse (20 levels)", fmt("%.0f ns/msg", parse),
+        "exact-layout single pass, SWAR decimals; general parser as fallback");
     std::int64_t v = 0;
+    const std::string dec_text = "97123.45000000";
     const double dec = best_mean_ns(kN, [&] {
-        for (std::size_t k = 0; k < kN; ++k) parse_e8("97123.45000000", v);
-        g_sink = static_cast<std::uint64_t>(v);
+        for (std::size_t k = 0; k < kN; ++k) {
+            parse_e8(dec_text, v);
+            g_sink = static_cast<std::uint64_t>(v);
+            asm volatile("" ::: "memory");
+        }
     });
-    add("Decimal string -> integer ticks", fmt("%.1f ns", dec), "no floating point");
+    add("Decimal string -> integer ticks", fmt("%.1f ns", dec), "two 8-byte SWAR steps, no floating point");
 
     // Whole adapter path over a synthetic session: envelope + parse + book sync +
     // engine + paper exchange, i.e. what a backtest does per message.
@@ -220,7 +232,7 @@ void bench_binance() {
     std::uint64_t id = 1000;
     std::map<Price, Qty> bids, asks;
     for (int k = 1; k <= 50; ++k) bids[mid - k] = asks[mid + k] = 1000;
-    std::string snap = "{\"lastUpdateId\":1000,\"bids\":[";
+    std::string snap = "{\"lastUpdateId\":1001,\"bids\":[";  // covers the first update: the book syncs
     for (auto it = bids.rbegin(); it != bids.rend(); ++it) snap += (it == bids.rbegin() ? "" : ",") + level(it->first, it->second);
     snap += "],\"asks\":[";
     for (auto it = asks.begin(); it != asks.end(); ++it) snap += (it == asks.begin() ? "" : ",") + level(it->first, it->second);
@@ -233,7 +245,7 @@ void bench_binance() {
             aa += (j > 1 ? "," : "") + level(mid + j, static_cast<Qty>(rng() % 3000) + 1);
         }
         msgs.push_back(R"({"stream":"btcusdt@depth@100ms","data":{"e":"depthUpdate","E":)" +
-                       std::to_string(1'700'000'000'000ll + k * 10) + ",\"U\":" + std::to_string(id + 1) + ",\"u\":" +
+                       std::to_string(1'700'000'000'000ll + k * 10) + ",\"s\":\"BTCUSDT\",\"U\":" + std::to_string(id + 1) + ",\"u\":" +
                        std::to_string(id + 1) + ",\"b\":[" + bb + "],\"a\":[" + aa + "]}}");
         ++id;
     }

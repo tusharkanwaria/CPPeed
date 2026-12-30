@@ -66,6 +66,14 @@ inline MdPacket encode_md(const InputEvent& e) {
     return b;
 }
 
+// Header checks only (length, type, side): what decode_md rejects.
+inline bool valid_md(const std::byte* p, std::size_t n) {
+    if (n != kMdSize) return false;
+    const char t = detail::get<char>(p, 0);
+    return (t == 'A' || t == 'R') && detail::get<std::uint8_t>(p, 1) <= 1;
+}
+inline std::uint64_t md_seq(const std::byte* p) { return detail::get<std::uint64_t>(p, 4); }
+
 // Returns false for a malformed packet.
 inline bool decode_md(const std::byte* p, std::size_t n, InputEvent& e) {
     if (n != kMdSize) return false;

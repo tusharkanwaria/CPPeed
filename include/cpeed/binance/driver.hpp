@@ -1,6 +1,8 @@
 #pragma once
+#include <cstring>
 #include <vector>
 #include "../metrics.hpp"
+#include "../sys/tsc.hpp"
 #include "../pipeline.hpp"
 #include "book_sync.hpp"
 #include "recording.hpp"
@@ -35,8 +37,62 @@ public:
 
     void message(std::string_view msg, Nanos recv_ns) {
         if (rec_) rec_->write(RecordKind::Message, 0, recv_ns, msg);
-        const Nanos t0 = now_ns();
+        const std::uint64_t t0 = sys::rdtsc();
         ++stats_.messages;
+        if (!fast_message(msg, recv_ns)) slow_message(msg, recv_ns);
+        stats_.decode_ns.record(sys::tsc_clock().to_ns(sys::rdtsc() - t0));
+    }
+
+private:
+    // Binance's combined-stream envelope exactly as sent, {"stream":"...","data":{...}},
+    // with the payload in its exact layout: parsed in one pass, without first skipping
+    // over the payload to find where it ends. Anything else (or anything malformed)
+    // returns false before any effect, and slow_message handles it the general way.
+    bool fast_message(std::string_view msg, Nanos recv_ns) {
+        const char* p = msg.data();
+        const char* const end = p + msg.size();
+        if (!detail::lit(p, end, R"({"stream":")")) return false;
+        const char* q = detail::find_quote(p, end);
+        if (q == end || q == p || std::memchr(p, '\\', static_cast<std::size_t>(q - p))) return false;
+        const std::string_view stream(p, static_cast<std::size_t>(q - p));
+        p = q + 1;
+        if (!detail::lit(p, end, R"(,"data":)") || end - p < 2 || end[-1] != '}') return false;
+        const std::string_view data(p, static_cast<std::size_t>(end - 1 - p));
+        const auto at = stream.find('@');
+        if (at == std::string_view::npos) return false;
+        std::size_t i = 0;
+        while (i < syms_.size() && stream.substr(0, at) != syms_[i].lower) ++i;
+        if (i == syms_.size()) return false;
+        const std::string_view kind = stream.substr(at + 1);
+        std::size_t used = 0;
+        if (kind.rfind("depth", 0) == 0) {
+            if (!parse_depth_update_exact(data, syms_[i].scale, update_, used) || used != data.size()) return false;
+            apply_depth(i, recv_ns);
+            return true;
+        }
+        if (kind == "trade") {
+            if (!parse_trade_exact(data, syms_[i].scale, trade_, used) || used != data.size()) return false;
+            apply_trade(i, recv_ns);
+            return true;
+        }
+        return false;
+    }
+
+    void apply_depth(std::size_t i, Nanos recv_ns) {
+        latency(recv_ns, update_.event_ns, stats_.depth_us);
+        pipe_.advance_to(update_.event_ns);
+        syncs_[i].on_update(update_, pipe_.sink());
+        pipe_.drain();
+    }
+
+    void apply_trade(std::size_t i, Nanos recv_ns) {
+        latency(recv_ns, trade_.trade_ns, stats_.trade_us);
+        if (trade_.qty > 0)
+            pipe_.trade(static_cast<InstrumentId>(i), trade_.price, trade_.qty, trade_.buyer_is_maker ? Side::Sell : Side::Buy,
+                        trade_.id, trade_.event_ns);
+    }
+
+    void slow_message(std::string_view msg, Nanos recv_ns) {
         std::string_view stream, data;
         if (!parse_envelope(msg, stream, data)) {
             ++stats_.malformed;
@@ -55,24 +111,19 @@ public:
                 ++stats_.malformed;  // the next update shows the gap and triggers a resync
                 return;
             }
-            latency(recv_ns, update_.event_ns, stats_.depth_us);
-            pipe_.advance_to(update_.event_ns);
-            syncs_[i].on_update(update_, pipe_.sink());
-            pipe_.drain();
+            apply_depth(i, recv_ns);
         } else if (kind == "trade") {
             if (!parse_trade(data, syms_[i].scale, trade_)) {
                 ++stats_.malformed;
                 return;
             }
-            latency(recv_ns, trade_.trade_ns, stats_.trade_us);
-            if (trade_.qty > 0)
-                pipe_.trade(static_cast<InstrumentId>(i), trade_.price, trade_.qty,
-                            trade_.buyer_is_maker ? Side::Sell : Side::Buy, trade_.id, trade_.event_ns);
+            apply_trade(i, recv_ns);
         } else {
             ++stats_.unknown_streams;
         }
-        stats_.decode_ns.record(now_ns() - t0);
     }
+
+public:
 
     bool wants_snapshot(std::size_t i) const { return syncs_[i].wants_snapshot(); }
 

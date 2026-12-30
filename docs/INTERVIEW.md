@@ -21,7 +21,11 @@ Notes for presenting CPPeed on a CV and in interviews for low-latency / quant de
 - Measurement and correctness: TSC timing with coordinated-omission correction and
   hardware counters; huge pages and `mlockall`; libFuzzer targets for every wire parser;
   GCC/Clang CI with ASan, UBSan, TSan and clang-tidy.
-- Also: a deterministic trading engine (~45–70 ns market data to decision), a Binance
+- Made every hot-path component faster and proved each change kept behaviour identical
+  (old code kept as a reference for differential tests and fuzzing; whole-system order
+  hashes compared across versions): Binance JSON 3.6× (SWAR decimals, schema-exact
+  parsing, multiply instead of divide), order book worst case 3×, engine 1.3×.
+- Also: a deterministic trading engine (~50 ns market data to decision), a Binance
   adapter and order gateway from the socket up, and a paper exchange with queue position,
   whose backtests reproduce live sessions bit for bit.
 
@@ -134,6 +138,37 @@ have queued. The histogram back-fills those samples for fixed-rate tests
 pointer, a TSC and the raw argument bytes in a fixed record in an SPSC ring; another thread
 formats. Strings must be literals or copied into a fixed `log::Str`. If the ring is full it
 drops and counts rather than blocking.
+
+**How do you know an optimisation didn't change behaviour?**
+Three ways. The replaced code stays in the repo verbatim (`tests/reference/*_v1.hpp`) and
+the new code is compared with it on millions of random and mutated inputs, and under
+libFuzzer. Whole-system decisions are fingerprinted (order hashes, PnL, counters from
+simulated sessions, every strategy through the Binance adapter, ITCH books) and must
+match the previous commit exactly. And the instruction count per operation (Callgrind)
+backs up the timing, which on a shared VM is noisy. The differential test found a real
+bug in the old code the first time it ran: signed overflow in the decimal parser.
+
+**Your risk check executes more instructions now. How is it faster?**
+It used to return at the first failed limit; the buy/sell-dependent tests were branches,
+and they mispredict when sides alternate. Now every limit is evaluated and combined with
+bitwise OR into one rarely-taken branch, the side-dependent parts become conditional
+moves, and the notional limit multiplies (with an overflow check) instead of dividing.
+98 instructions in 6.8 ns beat 40 in 8.3 ns. A failing order then works out which limit it
+broke, in the old priority order, so the result is identical.
+
+**Have you seen the compiler undo an optimisation?**
+Yes: GCC deleted my prefetches. A helper whose only effect was `__builtin_prefetch` looked
+pure to GCC, so calls to it (whose "result" was unused) were removed and the binary had
+no prefetch instructions; the "optimised" handler was 50% slower than the old one. Fixed
+with `[[gnu::always_inline]]`, and I now check `objdump` for the instruction.
+
+**How did you make the JSON parsing 3.6× faster without losing correctness?**
+Binance always sends the same layout, so a schema-exact parser matches it in one pass of
+literal compares and falls back to the general parser for anything else, before touching
+any state. Numbers: two 8-byte loads per decimal (find the dot with a bit trick and
+`tzcnt`, convert eight digits with three multiplies), and conversion to ticks multiplies by
+a precomputed reciprocal instead of dividing. The envelope is no longer scanned to find
+where the payload ends before the payload is parsed.
 
 **Why not kernel bypass?**
 It needs a NIC that supports it (Solarflare, Mellanox, or AF_XDP zero-copy drivers). On

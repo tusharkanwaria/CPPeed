@@ -21,6 +21,13 @@
 //
 // The engine is a template over the strategy (static dispatch: no virtual calls on the
 // hot path); apps pick one at run time with with_strategy().
+//
+// Optional traits a strategy may declare to let the engine skip work (both default to
+// false, which is always correct):
+//   static constexpr bool kIgnoresOnBook = true;      // on_book does nothing
+//   static constexpr bool kQuoteFromTopOfBook = true; // quote() is a pure function of the
+//       best level on each side (excluding our own orders), position, own orders and
+//       the configuration: the engine may reuse the last answer while those are unchanged
 namespace cpeed {
 
 struct Quote {
@@ -55,6 +62,17 @@ struct BookView {
                book.best_excluding(Side::Sell, own[1].price, own[1].qty, ask, aq) && bid < ask;
     }
 };
+
+template <class S>
+constexpr bool ignores_on_book() {
+    if constexpr (requires { S::kIgnoresOnBook; }) return S::kIgnoresOnBook;
+    else return false;
+}
+template <class S>
+constexpr bool quote_from_top_of_book() {
+    if constexpr (requires { S::kQuoteFromTopOfBook; }) return S::kQuoteFromTopOfBook;
+    else return false;
+}
 
 namespace detail {
 template <class S>
@@ -116,6 +134,8 @@ inline double seconds(Nanos a, Nanos b) { return static_cast<double>(a - b) / 1e
 class MarketMaker {
 public:
     static constexpr std::string_view kName = "mm";
+    static constexpr bool kIgnoresOnBook = true;
+    static constexpr bool kQuoteFromTopOfBook = true;
     static constexpr std::array<ParamSpec, 1> kParams{{
         {"edge_bps", 0, "minimum distance of each quote from fair value, in bps (0 = half_spread only)"},
     }};

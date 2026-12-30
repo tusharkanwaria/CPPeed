@@ -229,7 +229,7 @@ public:
         const std::uint64_t now = sys::rdtsc();
         if (now - last_order_ < interval_ticks_ || inflight_ >= kMaxInflight) return;
         last_order_ = now;
-        send_order(b, ask.price);
+        send_order(loc, b, ask.price);
     }
 
     void on_trade(std::uint16_t loc, const itch::Book& b, std::uint32_t px, std::uint64_t shares, char side, std::uint64_t ts) {
@@ -271,26 +271,23 @@ private:
         if (got) packet_.record(sys::rdtsc() - rx_tsc_);
     }
 
-    void send_order(const itch::Book& b, std::uint32_t price) {
-        ouch::EnterOrder e;
-        e.token[0] = 'T';
-        std::uint64_t s = seq_;
-        for (int i = 13; i >= 1; --i) {
-            e.token[static_cast<std::size_t>(i)] = static_cast<char>('0' + s % 10);
-            s /= 10;
+    // The order goes out from a pre-built frame for this symbol (OUCH Enter Order inside
+    // SoupBinTCP, every fixed field already encoded): only token, shares and price are
+    // written per order.
+    void send_order(std::uint16_t loc, const itch::Book& b, std::uint32_t price) {
+        auto& tpl = templates_[loc];
+        if (!tpl) [[unlikely]] {
+            ouch::EnterOrder e;
+            e.side = 'B';
+            e.stock = b.symbol;
+            e.tif = ouch::kTifIoc;
+            e.firm = ouch::text<4>("CPED");
+            tpl.emplace(e);
         }
-        e.side = 'B';
-        e.shares = o_.shares;
-        e.stock = b.symbol;
-        e.price = price;
-        e.tif = ouch::kTifIoc;
-        e.firm = ouch::text<4>("CPED");
-        std::byte payload[ouch::EnterOrder::kLength], pkt[ouch::EnterOrder::kLength + 3];
-        e.encode(payload);
-        const std::size_t n = soup::write_packet(pkt, soup::type::UnsequencedData, payload, sizeof payload);
+        const std::byte* pkt = tpl->fill(seq_, o_.shares, price);
         const std::uint64_t rt = rx_kernel_ns_ ? net::realtime_ns() : 0;
         const std::uint64_t t = sys::rdtsc();
-        if (!net::send_all(tcp_.get(), pkt, n)) {
+        if (!net::send_all(tcp_.get(), pkt, ouch::EnterOrderTemplate::kSize)) {
             tcp_.reset();
             return;
         }
@@ -302,7 +299,7 @@ private:
         ++inflight_;
         order_sent_ = true;
         if (logger_) CPEED_LOG(*logger_, "order %llu: buy %u %s @ %u, trigger seq %llu", static_cast<unsigned long long>(orders_),
-                               e.shares, log::Str(itch::trim(b.symbol)), price, static_cast<unsigned long long>(seq_));
+                               o_.shares, log::Str(itch::trim(b.symbol)), price, static_cast<unsigned long long>(seq_));
     }
 
     void poll_tcp() {
@@ -420,6 +417,7 @@ private:
     std::FILE* log_file_ = nullptr;
     std::unique_ptr<log::AsyncLogger> logger_;
     std::array<Pending, kMaxInflight> pending_{};
+    std::vector<std::optional<ouch::EnterOrderTemplate>> templates_ = std::vector<std::optional<ouch::EnterOrderTemplate>>(65536);
     std::uint64_t seq_ = 0, rx_tsc_ = 0, rx_kernel_ns_ = 0, last_order_ = 0, last_tx_ = 0, interval_ticks_ = 0;
     std::uint64_t messages_ = 0, bad_messages_ = 0, orders_ = 0, answered_ = 0, inflight_ = 0, accepted_ = 0, rejected_ = 0,
                   executed_ = 0, canceled_ = 0, filled_shares_ = 0, shm_published_ = 0;

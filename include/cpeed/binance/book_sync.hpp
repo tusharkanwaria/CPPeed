@@ -1,6 +1,8 @@
 #pragma once
 #include <deque>
 #include <map>
+#include <memory>
+#include <memory_resource>
 #include <vector>
 #include "../order_book.hpp"
 #include "messages.hpp"
@@ -35,6 +37,8 @@ public:
     };
 
     explicit BookSync(InstrumentId instrument) : instrument_(instrument) {}
+    BookSync(BookSync&&) noexcept = default;  // the pool moves with its maps (it lives on the heap)
+    BookSync& operator=(BookSync&&) noexcept = default;
 
     // (Re)start synchronisation, e.g. after (re)connecting. Pulls this instrument's quotes.
     template <class Sink>
@@ -112,7 +116,9 @@ private:
         Qty qty;
         OrderId id;  // synthetic order id the engine knows this level by
     };
-    using Ladder = std::map<Price, LevelState>;
+    // Ordered maps whose nodes come from a pool owned by this object: a new price level
+    // reuses a node freed by an old one instead of calling malloc on the market data path.
+    using Ladder = std::pmr::map<Price, LevelState>;
 
     template <class Sink>
     void restart(Nanos now, Sink&& sink) {
@@ -246,7 +252,8 @@ private:
     InstrumentId instrument_;
     bool synced_{false};
     std::deque<DepthUpdate> buffer_;
-    Ladder bids_, asks_;
+    std::unique_ptr<std::pmr::unsynchronized_pool_resource> pool_ = std::make_unique<std::pmr::unsynchronized_pool_resource>();
+    Ladder bids_{pool_.get()}, asks_{pool_.get()};
     std::vector<InputEvent> out_;
     std::uint64_t local_id_{0};
     OrderId next_id_{0};

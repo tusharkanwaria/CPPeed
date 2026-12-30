@@ -141,13 +141,6 @@ constexpr std::array<std::uint8_t, 256> kFamilyOf = [] {
     f['U'] = FReplace;
     return f;
 }();
-// Message types whose order reference sits at offset 11 and hits the order table.
-constexpr std::array<bool, 256> kHasRef = [] {
-    std::array<bool, 256> f{};
-    f['A'] = f['F'] = f['D'] = f['X'] = f['E'] = f['C'] = f['U'] = true;
-    return f;
-}();
-
 struct Run {
     std::array<std::uint64_t, 256> by_type{};
     std::array<LatencyHistogram, kFamilies> lat{};
@@ -162,10 +155,13 @@ struct Run {
 template <bool Timing, bool Until, class Books>
 std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, int prefetch, std::size_t max,
                     std::uint64_t until) {
-    FrameCursor cur(p, n), ahead(p, n);
+    FrameCursor cur(p, n), ahead(p, n), near(p, n);
     const std::byte* am;
     std::size_t alen;
+    const int near_distance = prefetch / 4;  // second stage: the book's best levels
     for (int k = 0; k < prefetch && ahead.next(am, alen); ++k) {
+    }
+    for (int k = 0; k < near_distance && near.next(am, alen); ++k) {
     }
     const std::byte* m;
     std::size_t len;
@@ -174,8 +170,13 @@ std::size_t process(const std::byte* p, std::size_t n, Books& books, Run& run, i
     while (run.messages < max && cur.next(m, len)) {
         // Software prefetch of the order-table slot of the message `prefetch` ahead: the
         // table is far larger than the caches, so without it most E/X/D/U lookups stall.
-        if (prefetch > 0 && ahead.next(am, alen) && kHasRef[static_cast<unsigned char>(am[0])] && alen >= 19)
-            books.prefetch(sys::load_be64(am + 11));
+        // Two-stage software prefetch: `prefetch` messages ahead, the order-table slot(s)
+        // and the book; a quarter of that ahead, the book's best levels (which needs the
+        // book itself in cache to find them).
+        if (prefetch > 0) {
+            if (ahead.next(am, alen)) books.prefetch_message(am, alen);
+            if (near_distance > 0 && near.next(am, alen)) books.prefetch_levels(am, alen);
+        }
         const auto type = static_cast<unsigned char>(m[0]);
         if constexpr (Until) {
             if (len >= 11) {

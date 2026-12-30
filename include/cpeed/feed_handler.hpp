@@ -16,14 +16,22 @@ public:
         std::uint64_t delivered{}, duplicates{}, gaps{}, malformed{};
     };
 
-    // Raw bytes from one multicast line.
+    // Raw bytes from one multicast line. The sequence number is read straight from the
+    // wire first: with two lines, half of all packets are the losing copy, and those are
+    // dropped without decoding the rest of the message.
     template <class Sink>
     void on_wire(const std::byte* p, std::size_t n, Sink&& sink) {
-        InputEvent m;
-        if (!wire::decode_md(p, n, m)) {
+        if (!wire::valid_md(p, n)) [[unlikely]] {
             ++stats_.malformed;
             return;
         }
+        if (stale_) return;
+        if (wire::md_seq(p) < expected_) {
+            ++stats_.duplicates;
+            return;
+        }
+        InputEvent m;
+        wire::decode_md(p, n, m);
         on_packet(m, sink);
     }
 
@@ -32,6 +40,13 @@ public:
     void on_packet(const InputEvent& m, Sink&& sink) {
         if (stale_) return;  // waiting for a snapshot
         if (m.seq < expected_) { ++stats_.duplicates; return; }
+        if (m.seq == expected_) [[likely]] {  // in order: deliver without buffering
+            ++stats_.delivered;
+            ++expected_;
+            sink(m);
+            drain(sink);
+            return;
+        }
         if (m.seq - expected_ >= kGapTolerance) {
             declare_gap(m, sink);
             return;
@@ -39,11 +54,6 @@ public:
         auto& slot = pending_[m.seq % kWindow];
         if (slot.seq == m.seq) { ++stats_.duplicates; return; }
         slot = m;
-        while (pending_[expected_ % kWindow].seq == expected_) {
-            ++stats_.delivered;
-            sink(pending_[expected_ % kWindow]);
-            ++expected_;
-        }
     }
 
     // Call once the snapshot (which includes everything up to last_seq) is applied.
@@ -57,6 +67,16 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    // Deliver what was buffered behind a gap that has just filled.
+    template <class Sink>
+    void drain(Sink& sink) {
+        while (pending_[expected_ % kWindow].seq == expected_) [[unlikely]] {
+            ++stats_.delivered;
+            sink(pending_[expected_ % kWindow]);
+            ++expected_;
+        }
+    }
+
     template <class Sink>
     void declare_gap(const InputEvent& m, Sink&& sink) {
         stale_ = true;

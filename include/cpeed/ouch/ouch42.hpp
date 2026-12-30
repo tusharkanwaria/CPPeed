@@ -88,6 +88,38 @@ struct EnterOrder {
     }
 };
 
+// A pre-built Enter Order inside its SoupBinTCP frame (52 bytes): everything that does
+// not change between orders (stock, side, time in force, firm, flags) is written once;
+// sending an order then patches the token, shares and price, three stores into a buffer
+// that is already the exact bytes to put on the socket.
+class EnterOrderTemplate {
+public:
+    static constexpr std::size_t kSize = 3 + EnterOrder::kLength;
+
+    explicit EnterOrderTemplate(const EnterOrder& base) {
+        sys::store_be16(buf_.data(), static_cast<std::uint16_t>(EnterOrder::kLength + 1));
+        buf_[2] = static_cast<std::byte>('U');  // SoupBinTCP Unsequenced Data
+        base.encode(buf_.data() + 3);
+    }
+
+    // Token "T" + 13 digits of `n` (zero padded), then shares and price.
+    const std::byte* fill(std::uint64_t n, std::uint32_t shares, std::uint32_t price) {
+        std::byte* t = buf_.data() + 3 + 1;
+        t[0] = static_cast<std::byte>('T');
+        for (int i = 13; i >= 1; --i) {
+            t[i] = static_cast<std::byte>('0' + n % 10);
+            n /= 10;
+        }
+        sys::store_be32(buf_.data() + 3 + 16, shares);
+        sys::store_be32(buf_.data() + 3 + 28, price);
+        return buf_.data();
+    }
+    const std::byte* data() const { return buf_.data(); }
+
+private:
+    std::array<std::byte, kSize> buf_{};
+};
+
 struct CancelOrder {
     static constexpr char kType = 'X';
     static constexpr std::size_t kLength = 19;

@@ -40,6 +40,8 @@ jobs:
           ./build/cpeed_itch --synthetic 3000 --symbols 5 --write day.itch
           head -c 4000 day.itch > corpus/itch/synthetic
           printf '{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[["97000.01","0.5"]],"a":[["97000.02","1.25"]]}' > corpus/binance_json/depth
+          printf '{"e":"depthUpdate","E":1700000000000,"s":"BTCUSDT","U":157,"u":160,"b":[["97000.01000000","0.50000000"]],"a":[["97000.02000000","1.25000000"]]}' > corpus/binance_json/depth8
+          printf '{"e":"trade","E":1700000000000,"s":"BTCUSDT","t":12345,"p":"97000.01000000","q":"0.01234000","T":1700000000000,"m":true,"M":true}' > corpus/binance_json/trade
       - name: Fuzz (60 s per target)
         run: |
           for t in itch moldudp64 soup_ouch binance_json; do
