@@ -17,12 +17,13 @@ library, namespace and binaries use the short name `cpeed`.
 | A full NASDAQ day ([workflow](.github/workflows/itch-day.yml), 30 Jan 2019) | |
 |---|---|
 | Messages / symbols | **368,366,634** / 8,713 |
-| One core, parse + book update | **14.3 M messages/s**, 70 ns/message mean |
-| Per message (timestamped individually) | p50 **49 ns**, p99 **345 ns**, p99.99 1.6 µs |
+| One core, parse + book update | **18.1 M messages/s**, 55 ns/message mean |
+| Per message (timestamped individually) | p50 **49 ns**, p99 **249 ns**, p99.99 1.26 µs |
 | Book integrity | 0 unknown order references, 0 book/order-table mismatches |
-| Software prefetch of order slots | 106.9 → 70.2 ns/message (−34%) |
-| 2 MB pages instead of 4 KB for the order table | 75.9 → 70.2 ns/message (−7.5%) |
-| -O2 → -O3 -march=native + LTO + PGO | 80.6 → 72.3 ns/message (−10%) |
+| Order table indexed by reference number instead of hashed ([why](docs/LATENCY.md#8-the-real-nasdaq-day-order-references-a-direct-mapped-table-and-what-did-not-work)) | 69.3 → 55.2 ns/message (−20%), identical final state |
+| Software prefetch of the next messages' order slots and books | 88.2 → 56.0 ns/message (−36%) |
+| 2 MB pages instead of 4 KB for the order table | 57.6 → 56.0 ns/message (−2.8%) |
+| -O2 → -O3 -march=native + LTO + PGO | 54.9 → 52.8 ns/message (−4%) |
 
 | Tick-to-trade on one host (loopback, 2-vCPU VM) | p50 | p99 |
 |---|---|---|
@@ -147,7 +148,7 @@ Method and full tables: [docs/LATENCY.md](docs/LATENCY.md) and [docs/BENCHMARKS.
 
 | Benchmark | Result |
 |---|---|
-| ITCH full NASDAQ day, one core (GitHub runner, AMD EPYC) | 14.3 M msgs/s; p50 49 ns, p99 345 ns per message |
+| ITCH full NASDAQ day, one core (GitHub runner, AMD EPYC 7763) | 18.1 M msgs/s (14.3 M before the direct-mapped order table); p50 49 ns, p99 249 ns per message |
 | ITCH synthetic day (VM) | 53 ns/msg with two-stage prefetch (62 before), 86 without |
 | Engine, market data event → decision (mean) | 53 ns (68 before) |
 | Order book add/cancel, dense / sparse book | 15 / 24 ns (16 / 74 before) |

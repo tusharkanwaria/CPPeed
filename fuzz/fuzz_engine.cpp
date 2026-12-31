@@ -29,6 +29,7 @@ bool is_exec(EventType t) {
 
 extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size) {
     EngineConfig cfg;
+    cfg.instruments = 2;  // enough for anything cross-instrument; each book is ~200 KB to set up per input
     auto engine = std::make_unique<Engine>(cfg);
     const RiskLimits limits = cfg.risk;
     std::vector<OrderRequest> sent;

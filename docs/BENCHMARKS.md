@@ -22,7 +22,9 @@ tick-to-trade loop and the optimisation log are in [LATENCY.md](LATENCY.md).
 | Broadcast ring publish (32-byte update) | 3.7 ns | producer never waits for readers |
 | Async logger call (4 args incl. a string) | p50 84, p90 160, p99 290, p99.9 472, p99.99 13166, max 30925 ns (n=200000) | hot path only; formatting on another thread; 0 dropped |
 
-Numbers from one run (30 Dec 2026). On this shared VM, results for the same binary vary
+Numbers from one run (30 Dec 2026), before the ITCH order table became direct-mapped
+(31 Dec): for the real NASDAQ day with the current code, see
+[LATENCY.md, section 8](LATENCY.md#8-the-real-nasdaq-day-order-references-a-direct-mapped-table-and-what-did-not-work). On this shared VM, results for the same binary vary
 from run to run by 10-30% for the nanosecond rows and more for the two-thread rows (SPSC
 throughput has ranged from 81 to 426 M msgs/s): its neighbours change. For before/after
 comparisons of each hot-path component, run alternately on the same machine at the same

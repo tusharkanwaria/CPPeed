@@ -45,30 +45,31 @@ cores, frequency governor and transparent-huge-page setting it ran with.
 `.github/workflows/itch-day.yml` downloads NASDAQ's public TotalView-ITCH 5.0 sample for
 30 January 2019 (4.8 GB compressed, 11.2 GB raw) and streams it through `cpeed_itch`:
 `gzip -dc` runs in another process, the handler is pinned to its own core, the order table
-sits on 2 MB huge pages, and memory is locked.
+sits on 2 MB huge pages, and memory is locked. (Run of 31 Dec 2026, with the direct-mapped
+order table and SIMD ladder of section 8.)
 
 | | |
 |---|---|
 | Messages | 368,366,634 (A 163.0 M, D 158.3 M, U 27.2 M, E 8.1 M, X 4.7 M, I 3.7 M, F 1.7 M, P 1.3 M, ...) |
 | Symbols | 8,713 |
-| Throughput, one core | **14.3 M messages/s**, 70.2 ns/message mean, I/O and decompression excluded |
-| Per message (with a timestamp on every message: 12.8–13.1 M messages/s) | p50 **49 ns**, p90 160 ns, p99 **345 ns**, p99.9 518 ns, p99.99 1.6 µs |
-| Peak live orders | 1,742,866 (order table: 4 M slots, 64 MB, never rehashed) |
-| Integrity | 0 unknown order references, 0 duplicate references, 0 over-executions, **0 book/order-table mismatches** |
-| Machine | GitHub Actions runner: AMD EPYC 9V74, 4 vCPUs, shared host |
+| Throughput, one core | **18.1 M messages/s**, 55.2 ns/message mean, I/O and decompression excluded (14.3 M, 70.2 ns before section 8) |
+| Per message (with a timestamp on every message: 15.2 M messages/s) | p50 **49 ns**, p90 98 ns, p99 **249 ns**, p99.9 471 ns, p99.99 1.26 µs (before: 345 ns at p99, 1.6 µs at p99.99) |
+| Peak live orders | 1,742,866 (order table: 16.7 M slots, 256 MB, plus a 64 MB side table that peaked at 1.42 M orders; never rehashed) |
+| Integrity | 0 unknown order references, 0 duplicate references, 0 over-executions, **0 book/order-table mismatches**; state digest `fe7f01325acfb7f4` |
+| Machine | GitHub Actions runner: AMD EPYC 7763, 4 vCPUs, shared host |
 
 Per message type (ns):
 
 | Message | Share | p50 | p90 | p99 | p99.9 |
 |---|---|---|---|---|---|
-| add (A/F) | 44.7% | 49 | 99 | 259 | 394 |
-| delete (D) | 43.0% | 59 | 136 | 320 | 468 |
-| replace (U) | 7.4% | 185 | 320 | 518 | 789 |
-| execute (E/C) | 2.2% | 49 | 117 | 283 | 419 |
-| cancel (X) | 1.3% | 40 | 80 | 210 | 419 |
+| add (A/F) | 44.7% | 49 | 79 | 177 | 379 |
+| delete (D) | 43.0% | 49 | 88 | 209 | 445 |
+| replace (U) | 7.4% | 98 | 236 | 419 | 654 |
+| execute (E/C) | 2.2% | 49 | 59 | 170 | 327 |
+| cancel (X) | 1.3% | 49 | 59 | 150 | 353 |
 
 Replace is the expensive one: it is a delete and an add of a different reference number,
-so two order-table probes (two likely cache misses) and two ladder updates.
+so two order-table lookups and two ladder updates.
 
 **How we know the books are right.** On a complete day every execute, cancel, delete and
 replace refers to an order the handler has seen, so any parsing or bookkeeping slip shows up
@@ -490,8 +491,22 @@ A/B on the runner (min of 5 rounds; full day: min of 2):
 
 (A second run, on a slower instance of the same runner type: 71.3 → 56.7 ns on the first
 120 M, 74.3 → 56.6 ns on the full day, −24%.) A bigger hash table helps too, because its
-probe chains shorten; at equal memory the direct-mapped table is still 13% faster. Window
-size: 2^23 −18%, 2^24 −20%, 2^25 −21% in the same run; 2^24 (256 MB) is the default.
+probe chains shorten; at equal memory the direct-mapped table is still 13% faster on these
+runners. Window size: 2^23 −18%, 2^24 −20%, 2^25 −21% in the same run; 2^24 (256 MB) is the
+default.
+
+The `itch-day` workflow now runs the comparison on every run. On its runner of 31 Dec
+(an older AMD EPYC 7763), same binary, full day:
+
+| Order table | Full day | |
+|---|---|---|
+| Hash, 2^22 slots (before) | 69.3 ns | |
+| Hash, 2^24 slots | 56.5 ns | −18.5% |
+| Direct-mapped, 2^24 slots (default) | **55.2 ns** | **−20.3%** |
+
+On this CPU most of the gain comes from the larger table, and direct mapping adds only 2%
+over a hash table of the same size (13% on the EPYC 9V74). Both are kept as options
+(`--table hash`, `--orders`); the default is the fastest on both machines.
 
 The side table must be sized up front. With 2^24 slots it peaks at 1.42 M orders (most of
 the 1.74 M live orders at peak are long-lived ones that lapped the window). Started small,

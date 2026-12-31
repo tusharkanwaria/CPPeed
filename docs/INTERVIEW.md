@@ -167,12 +167,14 @@ The ITCH order table. Every delete, cancel, execution and replace carries only a
 reference, so that lookup is the core of the handler. It was a hash table; I replaced it
 with a table indexed directly by reference (slot = ref mod 2^24), with the old hash table
 on the side for orders that outlive their slot. On the full NASDAQ day of 30 Jan 2019 that
-is 61.0 → 44.2 ns/message (−27%), same final state. The interesting part: I assumed
-NASDAQ's references increase, measured it, and they don't. 75% of adds are below the
-largest reference seen so far; they come in many interleaved increasing runs. It still
-works because within each run the orders being touched are recent, and direct mapping
-keeps them together where a hash scatters them. A hash table of the same size is 13%
-slower.
+is 61.0 → 44.2 ns/message (−27%) on one runner type and 69.3 → 55.2 (−20%) on another,
+same final state. The interesting part: I assumed NASDAQ's references increase, measured
+it, and they don't. 75% of adds are below the largest reference seen so far; they come in
+many interleaved increasing runs. It still works because within each run the orders being
+touched are recent, and direct mapping keeps them together where a hash scatters them.
+Honest split: part of the gain is just a bigger table (shorter probe chains). At equal
+size, direct mapping is 13% faster on an EPYC 9V74 but only 2% on an EPYC 7763; I report
+both.
 
 **How do you measure a 5% change on a shared machine?**
 I couldn't on my VM: the same binary ran 68 to 113 ns/msg depending on the neighbours. So

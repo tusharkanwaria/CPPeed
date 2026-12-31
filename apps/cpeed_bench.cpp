@@ -300,7 +300,7 @@ void bench_itch() {
         }
         add(prefetch ? "ITCH 5.0 parse + full-market book, prefetch 8 ahead" : "ITCH 5.0 parse + full-market book, no prefetch",
             fmt("%.1f ns/msg (%.1f M msgs/s)", best, 1e3 / best),
-            "synthetic day, 3 M messages, 2,000 symbols, 64 MB order table");
+            "synthetic day, 3 M messages, 2,000 symbols, direct-mapped order table (256 MB)");
     }
 }
 
