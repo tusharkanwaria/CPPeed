@@ -1,0 +1,40 @@
+name: exp-ab
+on:
+  push:
+    branches: ['exp/**']
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: Build variants
+        run: |
+          while read -r name rest; do
+            [ -z "$name" ] && continue
+            env_part=$(printf '%s\n' $rest | grep = | tr '\n' ' '); patches=$(printf '%s\n' $rest | grep -v = | tr '\n' ' ')
+            env $env_part exp/build_variant.sh "$name" $patches
+          done < exp/variants.txt
+          g++ -O2 -o prefix exp/prefix.cpp
+      - name: Day
+        run: |
+          df -h / /mnt || true
+          sudo mkdir -p /mnt/itch && sudo chown "$USER" /mnt/itch
+          curl -fsSL --retry 3 -o /mnt/itch/day.gz "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/01302019.NASDAQ_ITCH50.gz"
+          gzip -dc /mnt/itch/day.gz > /mnt/itch/day.itch && rm /mnt/itch/day.gz
+          ./prefix /mnt/itch/day.itch /mnt/itch/p120.itch 120000000
+          ls -l /mnt/itch; free -g; nproc; lscpu | grep -E "Model name|L3"
+      - name: A/B
+        run: |
+          { echo "## A/B on the first 120 M messages (in memory)"; python3 exp/ab.py /mnt/itch/p120.itch ${REPS:-5} $(cat exp/specs.txt); } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+        env:
+          REPS: 5
+      - name: Full day
+        if: hashFiles('exp/full.txt') != ''
+        run: |
+          { echo "## Full day"; python3 exp/ab.py /mnt/itch/day.itch 2 $(cat exp/full.txt); } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exp-ab
+          path: result.md

@@ -241,7 +241,7 @@ void bench_itch() {
     std::unique_ptr<itch::MarketBooks<>> books;
     constexpr std::size_t kAhead = 8;
     report("ITCH 5.0 into full-market books (prefetch 8 + 2)", measure("ITCH 5.0 into full-market books (prefetch 8 + 2)", idx.size(),
-               [&] { books = std::make_unique<itch::MarketBooks<>>(1u << 22); },
+               [&] { books = std::make_unique<itch::MarketBooks<>>(); },
                [&](std::size_t k) {
                    if (k + kAhead < idx.size()) itch_prefetch(*books, day.data() + idx[k + kAhead].first, idx[k + kAhead].second, false);
                    if (k + 2 < idx.size()) itch_prefetch(*books, day.data() + idx[k + 2].first, idx[k + 2].second, true);

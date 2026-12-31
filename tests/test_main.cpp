@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -70,6 +71,19 @@ static void test_book() {
     }
     CHECK(!book->reduce(999999999, 1));
     CHECK(!book->add(1u << 30, Side::Buy, 1, 1));  // outside the price window
+
+    // Prices from a corrupted packet: rejected, never wrapped into the window. With the
+    // window at INT64_MAX - 10, price - base for INT64_MIN used to overflow to level 11.
+    auto b2 = std::make_unique<OrderBook>(100);
+    b2->reset(std::numeric_limits<Price>::max() - 10);  // not a valid base: ignored
+    CHECK(b2->window_base() == 100 && b2->order_count() == 0);
+    CHECK(!b2->add(7, Side::Buy, std::numeric_limits<Price>::min(), 5));
+    CHECK(!b2->add(8, Side::Sell, std::numeric_limits<Price>::max(), 5));
+    CHECK(b2->level_qty(Side::Buy, std::numeric_limits<Price>::min()) == 0);
+    b2->reset(-1948);  // a window centred on a price of a hundred ticks starts below zero
+    CHECK(b2->window_base() == -1948);
+    CHECK(b2->add(9, Side::Buy, 100, 5) && b2->best_bid() == 100 && b2->level_qty(Side::Buy, 100) == 5);
+    CHECK(!b2->add(10, Side::Sell, std::numeric_limits<Price>::max(), 5));
 }
 
 static void test_feed() {

@@ -1,0 +1,4 @@
+hash22-old-table-old-ladder=variants/oldladder/cpeed_itch,--table,hash,--orders,4194304
+direct-old-ladder=variants/oldladder/cpeed_itch
+direct-simd-ladder=variants/base/cpeed_itch
+direct-simd-ladder-nokeyprefetch=variants/nokeypf/cpeed_itch
