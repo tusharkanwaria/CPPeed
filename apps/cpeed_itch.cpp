@@ -53,6 +53,7 @@ struct Options {
     int repeat = 1;
     std::vector<std::string> top;
     std::string json;
+    bool hash_table = false;
 };
 
 [[noreturn]] void usage() {
@@ -62,7 +63,8 @@ struct Options {
         "  --synthetic N         generate a synthetic day of N messages in memory\n"
         "  --symbols N           symbols in the synthetic day (default 2000)\n"
         "  --write FILE          save the synthetic day as a BinaryFILE and exit\n"
-        "  --orders N            initial order table capacity (default 4194304; grows if needed)\n"
+        "  --orders N            order table slots (default 4194304)\n"
+        "  --table KIND          direct (default): indexed by reference number | hash: hash table only\n"
         "  --pages MODE          auto (default) | huge | thp | small: order table page size\n"
         "  --reserve-hugepages N reserve N explicit 2 MB pages first (root)\n"
         "  --lock                mlockall: no page faults or swap after warm-up\n"
@@ -119,7 +121,11 @@ Options parse(int argc, char** argv) {
                 p = q + 1;
             }
         } else if (a == "--json") o.json = value();
-        else if (a == "-h" || a == "--help") usage();
+        else if (a == "--table") {
+            const std::string k = value();
+            if (k != "direct" && k != "hash") usage();
+            o.hash_table = k == "hash";
+        } else if (a == "-h" || a == "--help") usage();
         else if (o.input.empty() && (a == "-" || a[0] != '-')) o.input = a;
         else usage();
     }
@@ -216,11 +222,13 @@ std::size_t process_any(const std::byte* p, std::size_t n, Books& books, Run& ru
                     : process<false, false>(p, n, books, run, o.prefetch, o.max_messages, 0);
 }
 
+// The order table: direct-mapped by reference (default) or the hash table alone.
 using Books = MarketBooks<>;
+using HashBooks = MarketBooks<NoListener, HashOrderTable>;
 
 // Streams a .gz file or stdin through a fixed buffer; frames split across reads are
 // carried over to the next read.
-template <class Read>
+template <class Read, class Books>
 void stream(Read&& read, Books& books, Run& run, const Options& o) {
     constexpr std::size_t kBuf = 16u << 20;
     std::vector<std::byte> buf(kBuf);
@@ -244,6 +252,7 @@ std::string commas(std::uint64_t v) {
 
 double px(std::uint64_t p) { return static_cast<double>(p) / 10'000.0; }
 
+template <class Books>
 void print_book(const Books& books, const std::string& sym) {
     const std::uint16_t loc = books.locate_of(sym);
     if (!loc) {
@@ -270,52 +279,37 @@ void print_book(const Books& books, const std::string& sym) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-    const Options o = parse(argc, argv);
-    if (o.core >= 0 && !sys::pin_thread(o.core)) std::fprintf(stderr, "warning: could not pin to core %d\n", o.core);
-    if (o.reserve_hugepages) std::fprintf(stderr, "huge pages free: %zu\n", sys::reserve_hugepages(o.reserve_hugepages));
-
-    std::vector<std::byte> memory;  // synthetic data
-    const std::byte* mapped = nullptr;
-    std::size_t mapped_len = 0;
-    if (o.synthetic) {
-        SyntheticConfig cfg;
-        cfg.messages = o.synthetic;
-        cfg.symbols = o.symbols;
-        std::fprintf(stderr, "generating a synthetic day: %s messages, %u symbols...\n", commas(o.synthetic).c_str(), o.symbols);
-        memory = SyntheticDay(cfg).generate();
-        if (!o.write.empty()) {
-            FILE* f = std::fopen(o.write.c_str(), "wb");
-            if (!f || std::fwrite(memory.data(), 1, memory.size(), f) != memory.size()) {
-                std::perror(o.write.c_str());
-                return 1;
-            }
-            std::fclose(f);
-            std::fprintf(stderr, "wrote %s (%s bytes)\n", o.write.c_str(), commas(memory.size()).c_str());
-            return 0;
-        }
-        mapped = memory.data();
-        mapped_len = memory.size();
+// Order-independent fingerprint of the final state: two runs that agree on it built
+// the same books and hold the same live orders.
+template <class Books>
+std::uint64_t digest(const Books& books) {
+    auto mix = [](std::uint64_t h, std::uint64_t v) {
+        h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+        return h * 0xff51afd7ed558ccdull;
+    };
+    std::uint64_t h = 0;
+    for (std::size_t loc = 0; loc < Books::kLocates; ++loc) {
+        const Book& b = books.book(static_cast<std::uint16_t>(loc));
+        if (!b.listed) continue;
+        h = mix(h, loc);
+        for (std::size_t k = 0; k < b.bids.depth(); ++k)
+            h = mix(mix(mix(h, b.bids.level(k).price), b.bids.level(k).orders), b.bids.level(k).shares);
+        h = mix(h, 0xB1D);
+        for (std::size_t k = 0; k < b.asks.depth(); ++k)
+            h = mix(mix(mix(h, b.asks.level(k).price), b.asks.level(k).orders), b.asks.level(k).shares);
+        h = mix(mix(mix(mix(h, b.volume), b.notional), b.trades), b.last_price);
     }
-    const bool gz = o.input.size() > 3 && o.input.compare(o.input.size() - 3, 3, ".gz") == 0;
-    int fd = -1;
-    if (!o.synthetic && o.input != "-" && !gz) {
-        fd = ::open(o.input.c_str(), O_RDONLY);
-        struct stat st{};
-        if (fd < 0 || fstat(fd, &st) != 0) {
-            std::perror(o.input.c_str());
-            return 1;
-        }
-        mapped_len = static_cast<std::size_t>(st.st_size);
-        void* p = mmap(nullptr, mapped_len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
-        if (p == MAP_FAILED) {
-            std::perror("mmap");
-            return 1;
-        }
-        madvise(p, mapped_len, MADV_SEQUENTIAL);
-        mapped = static_cast<const std::byte*>(p);
-    }
+    std::uint64_t orders = 0;  // a sum of per-order hashes: independent of table order
+    books.orders().for_each([&](const OrderSlot& o) { orders += mix(mix(mix(0, o.key), o.price), o.shares); });
+    const auto& st = books.stats();
+    for (std::uint64_t v : {st.unknown_ref, st.duplicate_ref, st.over_execution, st.missing_level, st.crossed_updates,
+                            st.top_changes, std::uint64_t{st.symbols}})
+        h = mix(h, v);
+    return mix(h, orders);
+}
 
+template <class Books>
+bool replay(const Options& o, const std::byte* mapped, std::size_t mapped_len, bool gz) {
     const sys::TscClock clock;
     const double tpn = clock.ticks_per_ns();
     std::uint64_t ts_cost = ~0ull;
@@ -342,7 +336,7 @@ int main(int argc, char** argv) {
             gzFile g = gzopen(o.input.c_str(), "rb");
             if (!g) {
                 std::perror(o.input.c_str());
-                return 1;
+                return false;
             }
             gzbuffer(g, 1u << 20);
             stream([&](std::byte* dst, std::size_t n) { return static_cast<long>(gzread(g, dst, static_cast<unsigned>(n))); },
@@ -350,7 +344,7 @@ int main(int argc, char** argv) {
             gzclose(g);
 #else
             std::fputs("built without zlib: use  zcat FILE | cpeed_itch -\n", stderr);
-            return 1;
+            return false;
 #endif
         } else {
             stream([&](std::byte* dst, std::size_t n) { return static_cast<long>(::read(0, dst, n)); }, *books, run, o);
@@ -400,10 +394,17 @@ int main(int argc, char** argv) {
     }
     std::printf("\nhardware counters per message: %s\n",
                 sys::PerfCounters::describe(counters, static_cast<double>(run.messages)).c_str());
-    std::printf("order table: capacity %s, peak %s live orders, %s live at end, %zu rehash(es), %s, %s MB, %s MB on huge pages\n",
-                commas(ot.capacity()).c_str(), commas(ot.peak()).c_str(), commas(ot.size()).c_str(), ot.rehashes(),
-                sys::to_string(ot.memory().kind()), commas(ot.memory().size() >> 20).c_str(),
-                commas(ot.memory().huge_bytes() >> 20).c_str());
+    std::printf("order table (%s): capacity %s, peak %s live orders, %s live at end, %zu rehash(es), %s, %s MB, %s MB on huge pages\n",
+                o.hash_table ? "hash" : "direct-mapped", commas(ot.capacity()).c_str(), commas(ot.peak()).c_str(),
+                commas(ot.size()).c_str(), ot.rehashes(), sys::to_string(ot.memory().kind()),
+                commas(ot.memory().size() >> 20).c_str(), commas(ot.memory().huge_bytes() >> 20).c_str());
+    if constexpr (requires { ot.side(); })
+        std::printf("side table (orders that outlived their slot, or arrived out of order): %s moved there, peak %s, "
+                    "%s at end, capacity %s\n",
+                    commas(ot.moved_aside()).c_str(), commas(ot.side().peak()).c_str(), commas(ot.side().size()).c_str(),
+                    commas(ot.side().capacity()).c_str());
+    std::printf("state digest (every book level, print and live order): %016llx\n",
+                static_cast<unsigned long long>(digest(*books)));
     std::printf("integrity: unknown refs %s, duplicate refs %s, over-executions %s, book/table mismatches %s, "
                 "crossed after %s of %s top-of-book changes, truncated %s, unknown types %s\n",
                 commas(st.unknown_ref).c_str(), commas(st.duplicate_ref).c_str(), commas(st.over_execution).c_str(),
@@ -443,10 +444,60 @@ int main(int argc, char** argv) {
             std::fclose(f);
         }
     }
+    const bool clean = st.missing_level == 0 && run.truncated == 0;
+    return clean;
+}
+
+int main(int argc, char** argv) {
+    const Options o = parse(argc, argv);
+    if (o.core >= 0 && !sys::pin_thread(o.core)) std::fprintf(stderr, "warning: could not pin to core %d\n", o.core);
+    if (o.reserve_hugepages) std::fprintf(stderr, "huge pages free: %zu\n", sys::reserve_hugepages(o.reserve_hugepages));
+
+    std::vector<std::byte> memory;  // synthetic data
+    const std::byte* mapped = nullptr;
+    std::size_t mapped_len = 0;
+    if (o.synthetic) {
+        SyntheticConfig cfg;
+        cfg.messages = o.synthetic;
+        cfg.symbols = o.symbols;
+        std::fprintf(stderr, "generating a synthetic day: %s messages, %u symbols...\n", commas(o.synthetic).c_str(), o.symbols);
+        memory = SyntheticDay(cfg).generate();
+        if (!o.write.empty()) {
+            FILE* f = std::fopen(o.write.c_str(), "wb");
+            if (!f || std::fwrite(memory.data(), 1, memory.size(), f) != memory.size()) {
+                std::perror(o.write.c_str());
+                return 1;
+            }
+            std::fclose(f);
+            std::fprintf(stderr, "wrote %s (%s bytes)\n", o.write.c_str(), commas(memory.size()).c_str());
+            return 0;
+        }
+        mapped = memory.data();
+        mapped_len = memory.size();
+    }
+    const bool gz = o.input.size() > 3 && o.input.compare(o.input.size() - 3, 3, ".gz") == 0;
+    int fd = -1;
+    if (!o.synthetic && o.input != "-" && !gz) {
+        fd = ::open(o.input.c_str(), O_RDONLY);
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st) != 0) {
+            std::perror(o.input.c_str());
+            return 1;
+        }
+        mapped_len = static_cast<std::size_t>(st.st_size);
+        void* p = mmap(nullptr, mapped_len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+        if (p == MAP_FAILED) {
+            std::perror("mmap");
+            return 1;
+        }
+        madvise(p, mapped_len, MADV_SEQUENTIAL);
+        mapped = static_cast<const std::byte*>(p);
+    }
+
+    const bool clean = o.hash_table ? replay<HashBooks>(o, mapped, mapped_len, gz) : replay<Books>(o, mapped, mapped_len, gz);
     if (fd >= 0) {
         munmap(const_cast<std::byte*>(mapped), mapped_len);
         ::close(fd);
     }
-    const bool clean = st.missing_level == 0 && run.truncated == 0;
     return clean ? 0 : 1;
 }

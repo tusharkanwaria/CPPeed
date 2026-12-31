@@ -1,0 +1,7 @@
+hash22-old-default=variants/base/cpeed_itch,--table,hash,--orders,4194304,--prefetch,8
+hash24=variants/base/cpeed_itch,--table,hash,--orders,16777216,--prefetch,16
+direct24-pf8=variants/base/cpeed_itch,--orders,16777216,--prefetch,8
+direct24=variants/base/cpeed_itch,--orders,16777216,--prefetch,16
+direct24-ladder4lines=variants/pf4/cpeed_itch,--orders,16777216,--prefetch,16
+direct24-ladder4lines-alignedbook=variants/align/cpeed_itch,--orders,16777216,--prefetch,16
+hash24-ladder4lines-alignedbook=variants/align/cpeed_itch,--table,hash,--orders,16777216,--prefetch,16

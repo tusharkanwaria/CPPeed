@@ -1,0 +1,2 @@
+hash22-old-default=variants/base/cpeed_itch,--table,hash,--orders,4194304,--prefetch,8
+direct24-ladder4lines-alignedbook=variants/align/cpeed_itch,--orders,16777216,--prefetch,16

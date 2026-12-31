@@ -314,10 +314,100 @@ void test_book_edge_cases() {
 
 }  // namespace
 
+// References that do not fit the table's 47-bit key are rejected, never confused with an
+// empty slot. 2^64 - 1 used to wrap to the empty marker: deleting it removed nothing but
+// decremented the live count and reported a book mismatch; adding it made an order no
+// lookup could find.
+template <class Table>
+void check_reference_limits() {
+    MarketBooks<NoListener, Table> b(64, sys::PageMode::Small);
+    AddOrder a{};
+    a.locate = 7;
+    a.ref = 5;
+    a.side = 'B';
+    a.shares = 100;
+    a.price = 10'000;
+    b.on(a);
+    for (std::uint64_t r : std::initializer_list<std::uint64_t>{~0ull, ~0ull - 1, OrderKey::kRefMask, 1ull << 47, 1ull << 63}) {
+        OrderDelete d{};
+        d.ref = r;
+        b.on(d);
+        OrderExecuted e{};
+        e.ref = r;
+        e.shares = 1;
+        b.on(e);
+        AddOrder x = a;
+        x.locate = 0;
+        x.ref = r;
+        b.on(x);
+    }
+    CHECK(b.orders().size() == 1);
+    CHECK(b.stats().missing_level == 0);
+    CHECK(b.stats().unknown_ref == 10 && b.stats().duplicate_ref == 5);
+    CHECK(b.book(0).bids.empty() && b.book(7).bids.best().shares == 100);
+    // The largest valid reference works like any other.
+    AddOrder big = a;
+    big.ref = OrderKey::kRefMask - 1;
+    b.on(big);
+    CHECK(b.orders().size() == 2 && b.book(7).bids.best().shares == 200);
+    OrderDelete d{};
+    d.ref = big.ref;
+    b.on(d);
+    CHECK(b.orders().size() == 1 && b.book(7).bids.best().shares == 100);
+}
+
+// The direct-mapped table on a stream where orders outlive their slot many times over
+// (a 64-slot table, thousands of live orders), with late and duplicate references.
+void test_direct_table_laps() {
+    MarketBooks<> d(64, sys::PageMode::Small);
+    MarketBooks<NoListener, HashOrderTable> h(64, sys::PageMode::Small);
+    std::mt19937_64 rng(9);
+    std::vector<std::uint64_t> live;
+    std::uint64_t next = 1;
+    for (int i = 0; i < 200'000; ++i) {
+        if (live.empty() || rng() % 3) {
+            AddOrder a{};
+            a.locate = static_cast<std::uint16_t>(1 + rng() % 4);
+            a.ref = rng() % 50 ? next++ : (next > 500 ? next - 1 - rng() % 500 : next);  // some late or repeated
+            a.side = rng() & 1 ? 'S' : 'B';
+            a.shares = static_cast<std::uint32_t>(1 + rng() % 100);
+            a.price = static_cast<std::uint32_t>(1000 + rng() % 20);
+            d.on(a);
+            h.on(a);
+            live.push_back(a.ref);
+        } else {
+            const std::size_t k = rng() % live.size();
+            OrderDelete x{};
+            x.ref = live[k];
+            live[k] = live.back();
+            live.pop_back();
+            d.on(x);
+            h.on(x);
+        }
+    }
+    CHECK(d.orders().size() == h.orders().size());
+    CHECK(d.orders().side().size() > 1000);  // most live orders have lapped the window
+    CHECK(d.stats().duplicate_ref == h.stats().duplicate_ref && d.stats().unknown_ref == h.stats().unknown_ref);
+    CHECK(d.stats().duplicate_ref > 0 && d.stats().missing_level == 0);
+    bool same = true;
+    for (std::uint16_t loc = 1; loc <= 4; ++loc) {
+        const Book &x = d.book(loc), &y = h.book(loc);
+        same = same && x.bids.depth() == y.bids.depth() && x.asks.depth() == y.asks.depth();
+        for (std::size_t k = 0; same && k < x.bids.depth(); ++k)
+            same = x.bids.level(k).shares == y.bids.level(k).shares && x.bids.level(k).orders == y.bids.level(k).orders;
+        for (std::size_t k = 0; same && k < x.asks.depth(); ++k)
+            same = x.asks.level(k).shares == y.asks.level(k).shares && x.asks.level(k).orders == y.asks.level(k).orders;
+    }
+    CHECK(same);
+}
+
 int main() {
     test_roundtrip();
     test_book_edge_cases();
     test_books_against_model();
+    check_reference_limits<OrderTable>();
+    check_reference_limits<HashOrderTable>();
+    test_direct_table_laps();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
