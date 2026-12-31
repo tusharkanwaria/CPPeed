@@ -26,13 +26,21 @@ public:
     static constexpr std::size_t kMaxOrders = kSlots / 2;
     static constexpr Qty kMaxOrderQty = (Qty{1} << 44) - 1;
 
-    explicit OrderBook(Price base = 8000) : base_(base) {}
+    // Window bases outside [-kMaxBase, kMaxBase] are ignored (the window stays where it
+    // was), so that base + level and the engine's arithmetic on prices cannot overflow,
+    // whatever a feed sends. (Negative bases are normal: a window centred on a price of
+    // a few hundred ticks starts below zero.)
+    static constexpr Price kMaxBase = Price{1} << 40;
+
+    explicit OrderBook(Price base = 8000) : base_(valid_base(base) ? base : 0) {}
 
     // Clear and move the price window to [base, base + kLevels).
     void reset(Price base) {
         clear();
-        base_ = base;
+        if (valid_base(base)) [[likely]]
+            base_ = base;
     }
+    static constexpr bool valid_base(Price base) { return base >= -kMaxBase && base <= kMaxBase; }
 
     Price window_base() const { return base_; }
 
@@ -56,9 +64,8 @@ public:
     }
 
     bool add(OrderId id, Side side, Price price, Qty qty) {
-        const auto level = price - base_;
-        if (id == 0 || qty <= 0 || qty > kMaxOrderQty || level < 0 || level >= static_cast<Price>(kLevels) ||
-            orders_ >= kMaxOrders) [[unlikely]]
+        Price level;
+        if (id == 0 || qty <= 0 || qty > kMaxOrderQty || !level_of_price(price, level) || orders_ >= kMaxOrders) [[unlikely]]
             return false;
         std::size_t i = home(id);
         while (used(i)) {
@@ -122,9 +129,9 @@ public:
     }
 
     Qty level_qty(Side side, Price price) const {
-        const auto level = price - base_;
-        if (level < 0 || level >= static_cast<Price>(kLevels)) return 0;
-        return qty_[index(side)][level];
+        Price level;
+        if (!level_of_price(price, level)) return 0;
+        return qty_[index(side)][static_cast<std::size_t>(level)];
     }
 
     // Best price on `side` and its quantity after removing `own` quantity resting at
@@ -160,6 +167,11 @@ private:
                (static_cast<std::uint64_t>(side) << 56) | (static_cast<std::uint64_t>(gen_) << 57);
     }
     static Qty qty_of(std::uint64_t m) { return static_cast<Qty>(m & ((std::uint64_t{1} << 44) - 1)); }
+    // price - base_, if it is a level of the window. Checked subtraction: a price from a
+    // corrupted packet near INT64_MIN or INT64_MAX must be rejected, not wrapped into range.
+    bool level_of_price(Price price, Price& level) const {
+        return !__builtin_sub_overflow(price, base_, &level) && level >= 0 && level < static_cast<Price>(kLevels);
+    }
     static std::int64_t level_of(std::uint64_t m) { return static_cast<std::int64_t>((m >> 44) & 0xFFF); }
     static int side_of(std::uint64_t m) { return static_cast<int>((m >> 56) & 1); }
     static std::uint32_t gen_of(std::uint64_t m) { return static_cast<std::uint32_t>(m >> 57); }

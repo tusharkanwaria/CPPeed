@@ -30,7 +30,7 @@ jobs:
           {
             echo "## Full NASDAQ day: ${FILE}"
             echo '```'
-            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --lock --json day.json
+            gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 192 --lock --json day.json
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY" result.md
       - name: Books at noon
@@ -41,6 +41,19 @@ jobs:
             gzip -dc day.gz | ./build/cpeed_itch - --no-timing --until 12:00:00 --top AAPL,MSFT,AMZN,QQQ,TSLA | sed -n '/stopped at/,$p'
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY" result.md
+      - name: Order table, direct-mapped vs hash
+        run: |
+          {
+            echo "## Order table (same day, no per-message timing): direct-mapped by reference vs a hash table"
+            echo '| Table | Parse + book, mean | State digest |'
+            echo '|---|---|---|'
+            for v in "direct-mapped, 2^24 slots (default)|" "hash, 2^24 slots|--table hash" "hash, 2^22 slots (before)|--table hash --orders 4194304"; do
+              out=$(gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 192 --no-timing ${v#*|})
+              r=$(echo "$out" | sed -n 's/.*= \([0-9.]*\) M msgs\/s, \([0-9.]*\) ns\/msg.*/\2 ns\/msg (\1 M msgs\/s)/p')
+              d=$(echo "$out" | sed -n 's/^state digest.*: //p')
+              echo "| ${v%%|*} | $r | $d |"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY" result.md
       - name: Software prefetch and page size
         run: |
           {
@@ -49,7 +62,7 @@ jobs:
             echo '|---|---|'
             for v in "prefetch 8, 2 MB pages|--prefetch 8 --pages huge" "no prefetch, 2 MB pages|--prefetch 0 --pages huge" \
                      "prefetch 8, 4 KB pages|--prefetch 8 --pages small" "no prefetch, 4 KB pages|--prefetch 0 --pages small"; do
-              r=$(gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 128 --no-timing ${v#*|} \
+              r=$(gzip -dc day.gz | sudo ./build/cpeed_itch - --core 1 --reserve-hugepages 192 --no-timing ${v#*|} \
                   | sed -n 's/.*= \([0-9.]*\) M msgs\/s, \([0-9.]*\) ns\/msg.*/\2 ns\/msg (\1 M msgs\/s)/p')
               echo "| ${v%%|*} | $r |"
             done

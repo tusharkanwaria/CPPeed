@@ -41,7 +41,7 @@ How each number is measured, what was optimised and what was not:
 
 | Area | Highlights |
 |---|---|
-| **ITCH 5.0 feed handler** | All 23 message types, zero-copy big-endian decoding, compile-time dispatch (a handler declares `on(const M&)` for what it needs; the rest is dead code). Full-market books: 16-byte order slots on huge pages with backward-shift deletion, books indexed by stock locate, price ladders with the best level at the back, software prefetch of the order slots of the next messages. |
+| **ITCH 5.0 feed handler** | All 23 message types, zero-copy big-endian decoding, compile-time dispatch (a handler declares `on(const M&)` for what it needs; the rest is dead code). Full-market books: an order table indexed directly by reference number (16-byte slots on huge pages; a hash table on the side for orders that outlive their slot), books indexed by stock locate, price ladders with the best level at the back, two-stage software prefetch for the next messages. |
 | **Market data transport** | MoldUDP64 framing; arbitration of any number of lines (first copy wins, early packets held, duplicates dropped); gaps that the other line does not fill within the arbitration delay are re-requested from the retransmission server; heartbeats reveal losses at the end of a burst. |
 | **Order entry** | OUCH 4.2 (Enter, Cancel; Accepted, Executed, Canceled, Rejected, System Event) over SoupBinTCP 3.0 (login, sequenced/unsequenced data, heartbeats, incremental framing). `cpeed_venue` fills IOC orders against the book it publishes. |
 | **Networking** | Multicast join, `recvmmsg` batches, `SO_TIMESTAMPING` (software and hardware) receive timestamps, `SO_BUSY_POLL`, an epoll loop without `std::function`, an io_uring receive path on raw system calls (`DEFER_TASKRUN`, optional `SQPOLL`), TCP with Nagle and delayed ACKs off. Also: own TLS + HTTP/1.1 + RFC 6455 WebSocket client for Binance. |
@@ -54,7 +54,7 @@ How each number is measured, what was optimised and what was not:
 | **Binance gateway** | Signed REST (HMAC-SHA256), exchange filters, idempotent client order ids, crash recovery from an atomically written state file, unknown-status (`-1007`) resolution, rate limits, balance reconciliation, loss limits. |
 | **Paper exchange** | Fees, order latency, **queue-position model**, depth-walking taker fills, cancel/fill races. |
 | **Backtesting** | Recorded L2 sessions, historical trades and klines; parallel grids; walk-forward and hold-out evaluation; fill markouts. |
-| **Correctness** | ITCH books checked against a reference model and on a full day; libFuzzer targets for every wire parser (ITCH, MoldUDP64, SoupBinTCP/OUCH, Binance JSON) with invariant checks; MoldUDP64 recovery under loss, reordering and duplication; end-to-end tests over loopback in all three receive modes; GCC and Clang, ASan/UBSan and TSan, clang-tidy in CI; bit-exact replay of live sessions. |
+| **Correctness** | ITCH books checked against a reference model and on a full day; libFuzzer targets for every wire parser (ITCH, MoldUDP64, SoupBinTCP/OUCH, Binance JSON) and for the trading engine on arbitrary event streams, with invariant and differential checks; MoldUDP64 recovery under loss, reordering and duplication; end-to-end tests over loopback in all three receive modes; GCC and Clang, ASan/UBSan and TSan, clang-tidy in CI; bit-exact replay of live sessions. |
 
 ## Quick start
 
@@ -92,7 +92,8 @@ K=$(scripts/fetch_binance_klines.sh BTCUSDT 2023-01 2026-11 15m)   # downloads, 
 
 | Program | Purpose |
 |---|---|
-| `cpeed_itch` | ITCH 5.0 feed handler benchmark: a NASDAQ day file (raw, `.gz` or stdin) or a synthetic day → full-market books; throughput, latency per message type, counters, integrity checks, books at `--until HH:MM:SS`. `--prefetch K`, `--pages`, `--core`, `--lock`. |
+| `cpeed_itch` | ITCH 5.0 feed handler benchmark: a NASDAQ day file (raw, `.gz` or stdin) or a synthetic day → full-market books; throughput, latency per message type, counters, integrity checks, a digest of the final state, books at `--until HH:MM:SS`. `--table direct\|hash`, `--orders N`, `--prefetch K`, `--pages`, `--core`, `--lock`. |
+| `itch_refs` | How order references behave on a real day (runs, ages) and what a direct-mapped order table would do with them. |
 | `cpeed_venue` | NASDAQ-style venue: publishes an ITCH day as MoldUDP64 on A/B multicast lines (`--loss-a/b` to drop packets), serves retransmissions, accepts OUCH over SoupBinTCP and fills IOC orders; measures wire-to-wire tick-to-trade. |
 | `cpeed_t2t` | Trading client: A/B arbitration, books, a taker rule, OUCH orders; `--mode` spin, epoll or uring; wake-up, tick-to-trade, in-process and round-trip latencies; `--shm` publishes book updates; `--log` uses the async logger. |
 | `cpeed_md_reader` | Second process reading the shared-memory book updates; cross-process latency. |
@@ -176,12 +177,19 @@ microseconds matter.
   loopback, with loss on both lines, in spin, epoll and io_uring modes.
 - Seqlock and broadcast ring under concurrent readers (threads and a forked process), the
   async logger, UDP/epoll/io_uring/TCP sockets, huge-page buffers (`tests/test_lowlatency.cpp`).
-- Fuzzing (`fuzz/`): libFuzzer + ASan/UBSan on the ITCH handler (with a book invariant
-  check), MoldUDP64, SoupBinTCP/OUCH and Binance JSON; one minute each in CI.
-- Equivalence (`tests/test_equivalence.cpp`): the optimised parsers, risk check and feed
-  handler against the code they replaced, kept verbatim in `tests/reference/`, on millions
-  of random, mutated and edge-case inputs; `scripts/same_decisions.sh` checks whole-system
-  decisions (order hashes, PnL) against any earlier commit.
+- Fuzzing (`fuzz/`): libFuzzer + ASan/UBSan on the ITCH handler (book invariant, and the
+  direct-mapped order table against the hash table on every input), MoldUDP64,
+  SoupBinTCP/OUCH, Binance JSON (against the replaced parser), and the whole trading engine
+  on arbitrary event streams (incremental PnL against a full recomputation); one minute
+  each in CI. The full NASDAQ day also runs clean under ASan/UBSan.
+- Equivalence (`tests/test_equivalence.cpp`): the optimised parsers, risk check, feed
+  handler, ITCH order table and price ladder against the code they replaced, kept in the
+  library or verbatim in `tests/reference/`, on millions of random, mutated and edge-case
+  inputs; `scripts/same_decisions.sh` checks whole-system decisions (order hashes, PnL)
+  against any earlier commit; `cpeed_itch` prints a digest of the final books and orders,
+  identical on the full day for every speed-only change.
+- Performance A/B (`itch-ab` workflow): two git refs built and run alternately on a real
+  NASDAQ day on a CI runner, min and median of several rounds, plus the state digest.
 - CI: GCC and Clang, release, ASan/UBSan and TSan builds, clang-tidy.
 - Unit and model-based tests for the book, the feed synchronisation, the OMS, risk, the paper
   exchange and the backtester (`tests/*.cpp`), run under ASan/UBSan and TSan in CI.

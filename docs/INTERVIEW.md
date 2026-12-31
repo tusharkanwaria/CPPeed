@@ -162,6 +162,40 @@ pure to GCC, so calls to it (whose "result" was unused) were removed and the bin
 no prefetch instructions; the "optimised" handler was 50% slower than the old one. Fixed
 with `[[gnu::always_inline]]`, and I now check `objdump` for the instruction.
 
+**What was the biggest single win on real exchange data?**
+The ITCH order table. Every delete, cancel, execution and replace carries only an order
+reference, so that lookup is the core of the handler. It was a hash table; I replaced it
+with a table indexed directly by reference (slot = ref mod 2^24), with the old hash table
+on the side for orders that outlive their slot. On the full NASDAQ day of 30 Jan 2019 that
+is 61.0 → 44.2 ns/message (−27%), same final state. The interesting part: I assumed
+NASDAQ's references increase, measured it, and they don't. 75% of adds are below the
+largest reference seen so far; they come in many interleaved increasing runs. It still
+works because within each run the orders being touched are recent, and direct mapping
+keeps them together where a hash scatters them. A hash table of the same size is 13%
+slower.
+
+**How do you measure a 5% change on a shared machine?**
+I couldn't on my VM: the same binary ran 68 to 113 ns/msg depending on the neighbours. So
+the A/B runs on a CI runner (`itch-ab.yml`): both builds alternate, five rounds on 120 M
+real messages held in memory plus the full day; min and median per build. Repeat runs
+agree to 1-2%. And every run prints a digest of the final books and live orders, so a
+speed-only change that alters results is caught immediately.
+
+**Tell me about an optimisation that did not transfer.**
+Prefetching the top 16 levels of each price ladder was 11% faster on the Intel VM,
+consistently, and 4% slower on the AMD runner. A 64-byte book layout, a branchless level
+search and side-specific prefetching were all neutral or worse there. They are documented
+as tried and dropped (LATENCY.md, section 8): measure on the machine you deploy on.
+
+**Has differential testing found real bugs?**
+Two in this project beyond the decimal overflow. Order reference 2^64 − 1: ref + 1 wrapped
+to 0, the empty-slot marker, so deleting it decremented the live count of the published
+hash table and reported a book mismatch. The coverage-guided fuzzer never produced it;
+running the old and new tables side by side on adversarial streams did, in seconds. And a
+new whole-engine fuzzer found `price - base` overflowing (undefined behaviour) in the
+crypto order book for a corrupted price, because the subtraction ran before the range
+check.
+
 **How did you make the JSON parsing 3.6× faster without losing correctness?**
 Binance always sends the same layout, so a schema-exact parser matches it in one pass of
 literal compares and falls back to the general parser for anything else, before touching

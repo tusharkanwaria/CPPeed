@@ -25,7 +25,8 @@ jobs:
 
   fuzz:
     # Coverage-guided fuzzing (libFuzzer + ASan/UBSan) of every parser that reads bytes
-    # from outside the process, one minute each.
+    # from outside the process, and of the trading engine on arbitrary event streams,
+    # one minute each.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -33,10 +34,10 @@ jobs:
       - run: |
           cmake -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                 -DCPEED_FUZZ=ON -DCPEED_SANITIZE=address,undefined
-          cmake --build build -j --target fuzz_itch fuzz_moldudp64 fuzz_soup_ouch fuzz_binance_json cpeed_itch
+          cmake --build build -j --target fuzz_itch fuzz_moldudp64 fuzz_soup_ouch fuzz_binance_json fuzz_engine cpeed_itch
       - name: Seed corpus
         run: |
-          mkdir -p corpus/itch corpus/moldudp64 corpus/soup_ouch corpus/binance_json
+          mkdir -p corpus/itch corpus/moldudp64 corpus/soup_ouch corpus/binance_json corpus/engine
           ./build/cpeed_itch --synthetic 3000 --symbols 5 --write day.itch
           head -c 4000 day.itch > corpus/itch/synthetic
           printf '{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[["97000.01","0.5"]],"a":[["97000.02","1.25"]]}' > corpus/binance_json/depth
@@ -44,7 +45,7 @@ jobs:
           printf '{"e":"trade","E":1700000000000,"s":"BTCUSDT","t":12345,"p":"97000.01000000","q":"0.01234000","T":1700000000000,"m":true,"M":true}' > corpus/binance_json/trade
       - name: Fuzz (60 s per target)
         run: |
-          for t in itch moldudp64 soup_ouch binance_json; do
+          for t in itch moldudp64 soup_ouch binance_json engine; do
             ./build/fuzz_$t corpus/$t -max_total_time=60 -max_len=4096 -timeout=10 -print_final_stats=1 2>&1 | tail -12
           done
 

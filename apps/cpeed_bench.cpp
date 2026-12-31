@@ -281,7 +281,7 @@ void bench_itch() {
     for (int prefetch : {0, 8}) {
         double best = 1e300;
         for (int rep = 0; rep < 3; ++rep) {
-            auto books = std::make_unique<itch::MarketBooks<>>(1u << 22);
+            auto books = std::make_unique<itch::MarketBooks<>>();
             itch::FrameCursor cur(day.data(), day.size()), ahead(day.data(), day.size());
             const std::byte* m;
             std::size_t len, n = 0;

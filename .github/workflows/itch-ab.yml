@@ -1,0 +1,58 @@
+name: itch-ab
+# A/B test of the ITCH handler: builds cpeed_itch from two git refs and runs them
+# alternately on a real NASDAQ day (the first 120 M messages in memory, five rounds;
+# then the full day, two rounds). Reports min and median ns/msg and the state digest,
+# which must be the same for both unless the change was meant to alter behaviour.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Git ref A (e.g. main)
+        default: main
+      head:
+        description: Git ref B (a branch, tag or commit)
+        required: true
+      args:
+        description: Extra cpeed_itch arguments for both (comma-separated)
+        default: ""
+jobs:
+  ab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+      - name: Build both refs
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_REF: ${{ inputs.head }}
+        run: |
+          for side in base head; do
+            ref=$BASE; [ $side = head ] && ref=$HEAD_REF
+            git worktree add "wt-$side" "$ref"
+            g++ -std=c++20 -O3 -DNDEBUG -DCPEED_HAVE_ZLIB -I"wt-$side/include" -o "itch-$side" "wt-$side/apps/cpeed_itch.cpp" -lz
+          done
+          g++ -O2 -o itch_prefix tools/itch_prefix.cpp
+      - name: Day
+        run: |
+          sudo mkdir -p /mnt/itch && sudo chown "$USER" /mnt/itch
+          curl -fsSL --retry 3 -o /mnt/itch/day.gz "https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/01302019.NASDAQ_ITCH50.gz"
+          gzip -dc /mnt/itch/day.gz > /mnt/itch/day.itch && rm /mnt/itch/day.gz
+          ./itch_prefix /mnt/itch/day.itch /mnt/itch/p120.itch 120000000
+          lscpu | grep -E "Model name|L3"
+      - name: A/B
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_REF: ${{ inputs.head }}
+          ARGS: ${{ inputs.args }}
+        run: |
+          extra=${ARGS:+,$ARGS}
+          {
+            echo "## $BASE vs $HEAD_REF"
+            echo "### First 120 M messages, in memory, 5 rounds"
+            python3 scripts/ab_itch.py /mnt/itch/p120.itch 5 "A=./itch-base$extra" "B=./itch-head$extra"
+            echo "### Full day, 2 rounds"
+            python3 scripts/ab_itch.py /mnt/itch/day.itch 2 "A=./itch-base$extra" "B=./itch-head$extra"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

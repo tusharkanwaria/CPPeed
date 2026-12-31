@@ -114,6 +114,9 @@ timing; table below). Eight messages ahead covers a memory latency of ~80–100 
 
 ### Order table layout
 
+(The hash table described here is now the side table of a direct-mapped one, which is
+23-25% faster on the real day: section 8.)
+
 - **16-byte slots.** Reference number (47 bits), side (1 bit) and stock locate (16 bits)
   share one 64-bit key; with price and open shares that is 16 bytes, four slots per cache
   line. Linear probing then usually finds a key in the line it already loaded.
@@ -346,10 +349,8 @@ instructions left in the binary. The prefetch helpers are now `[[gnu::always_inl
 and `objdump | grep prefetch` is part of checking the build.
 
 On the real NASDAQ day (30 Jan 2019, 368 M messages, GitHub runner with an AMD EPYC 7763)
-the gain is smaller: 70.2 → 68.6 ns/msg (14.3 → 14.6 M msgs/s), about the size of the
-difference between two runners. The full day's cost is dominated by order-table misses,
-which the first-stage prefetch already covered; the second stage helps most when many
-symbols' books compete for cache, as in the synthetic day.
+the gain was smaller: 70.2 → 68.6 ns/msg (14.3 → 14.6 M msgs/s), about the size of the
+difference between two runners. What did move the real day was the order table: section 8.
 
 ### Order book
 
@@ -425,3 +426,147 @@ On the same code, a tuned machine (section 5) removes most of the tail; kernel b
 kernel (~1.5 µs of ~1.9 µs). Below that, firms move the parsing and the decision onto
 FPGAs or the NIC. The parts of this pipeline that remain in software are at a few to a few
 tens of nanoseconds each, and each number above says how it was measured.
+
+## 8. The real NASDAQ day: order references, a direct-mapped table, and what did not work
+
+Section 7 tuned each component on synthetic data. This section starts from the real day
+instead (`tools/itch_refs.cpp`, the 11.2 GB file of 30 Jan 2019) and measures every
+candidate there, on GitHub's runners, before keeping it.
+
+### Measuring on a shared machine
+
+The development VM was too noisy for this: the same build of `cpeed_itch` measured 67.8,
+76.3, 79.8 and 113.2 ns/msg in four consecutive runs, because its last-level cache is
+shared with other tenants. Two things made the numbers trustworthy:
+
+- **A/B on a CI runner, interleaved.** `.github/workflows/itch-ab.yml` builds
+  `cpeed_itch` from two git refs and runs them alternately (`scripts/ab_itch.py`): five
+  rounds on the first 120 M messages held in memory, then the full day twice. All builds
+  see the same machine state; the runner (AMD EPYC 9V74) repeats a configuration to within
+  1-2%. The minimum of the five is reported.
+- **Identical results, checked on every run.** `cpeed_itch` prints a digest of the final
+  state: every price level of every book, every print, every live order, and the
+  integrity counters. A change that is meant to be faster only must leave it unchanged on
+  the full day (it is `fe7f01325acfb7f4` for 30 Jan 2019).
+
+Instruction counts (Cachegrind) back up the timing where the question is "more or less
+work", not "more or less waiting".
+
+### Order references are not one sequence
+
+The plan was a table indexed by reference number, on the assumption that NASDAQ hands out
+references in increasing order. The day says otherwise:
+
+| | |
+|---|---|
+| Adds (A, F, and U's new reference) | 134 M in the first 255 M messages; references 92 to 232 M |
+| Adds below the largest reference seen so far | **75%** (worst: 11.6 M below) |
+| Structure | many interleaved increasing runs; within a run steps of 4 to ~50, runs millions apart |
+| Age of the order a message touches (newest reference minus its own) | median ~8 M references |
+
+So "the last few thousand orders" is not one small region. But within each run, the
+orders touched are still recent ones, and a direct-mapped table keeps each run's recent
+orders together, which a hash spreads across the whole table.
+
+### The direct-mapped order table
+
+`itch::OrderTable` puts an order in slot (ref + 1) mod 2^24: a lookup is one load and
+compare, a delete one store, no probing and no backward shift. An order still live when
+its slot is needed again (2^24 references later) moves to the old hash table, kept as a
+side table; so does anything arriving out of order. The side table can only hold a
+reference if a reference at least 2^24 larger has been inserted, so misses and adds of new
+references never look there. Equivalence: the hash table it replaced stays in the library,
+and `tests/test_equivalence.cpp` and `fuzz/fuzz_itch.cpp` run both side by side on random
+and adversarial streams (out of order, duplicate and huge references, a 64-slot window that
+laps constantly); the real day ends in the same digest with either.
+
+A/B on the runner (min of 5 rounds; full day: min of 2):
+
+| Order table | First 120 M messages | Full day |
+|---|---|---|
+| Hash, 2^22 slots, 64 MB (before) | 58.2 ns | 61.0 ns |
+| Hash, 2^24 slots, 256 MB | 51.2 ns (−12%) | |
+| **Direct-mapped, 2^24 slots + side table** | **44.6 ns (−23%)** | **44.2 ns (−27.5%)** |
+
+(A second run, on a slower instance of the same runner type: 71.3 → 56.7 ns on the first
+120 M, 74.3 → 56.6 ns on the full day, −24%.) A bigger hash table helps too, because its
+probe chains shorten; at equal memory the direct-mapped table is still 13% faster. Window
+size: 2^23 −18%, 2^24 −20%, 2^25 −21% in the same run; 2^24 (256 MB) is the default.
+
+The side table must be sized up front. With 2^24 slots it peaks at 1.42 M orders (most of
+the 1.74 M live orders at peak are long-lived ones that lapped the window). Started small,
+it rehashed twice during the day, and the per-message timing showed it: a 26 ms stall on
+one message. It now starts at a quarter of the window (4 M slots, 64 MB), and the day runs
+with 0 rehashes.
+
+### What the cache simulator showed next
+
+With the order table fixed, Cachegrind on 60 M real messages (no prefetch, to see the raw
+misses) found the remaining misses in two places: adds writing order-table slots (the
+first-stage prefetch covers these) and the input stream itself. The price ladders hardly
+miss at all (L2 holds them); what they cost is **instructions**: ~310 instructions per
+message, of which ~67 are the ladder search (a scalar scan of up to 8 levels, then binary
+search for 20% of operations).
+
+**A SIMD ladder search.** Each ladder now keeps its levels' prices as ordering keys in an
+array of their own, in the same allocation as the levels (`LevelStore`). The search checks
+the best level first (a third of all operations: two compares), then compares eight keys
+at once with SSE2 (baseline x86-64, so the default build has it), up to 32 levels deep,
+and only then falls back to binary search; moves of up to eight levels are inline loops
+instead of `memmove` calls. Getting it to pay took three rounds of instruction counting
+on the real day:
+
+| Ladder (first 120 M messages) | Instructions | Runner, min of 5 |
+|---|---|---|
+| Scalar scan of 8 levels, then binary search (before) | 40.58 G | 57.3 ns |
+| SIMD, first version | 43.43 G | |
+| + best-level fast path, inline small moves, scan for short ladders | (on 20 M: 7.81 → 7.44 G) | |
+| + `ctz` instead of `popcount` (below) | 41.44 G | **55.4 ns (−3.3%)** |
+| same, without prefetching the key line | | 58.3 ns (+1.7%) |
+
+On the full day: 56.8 → 55.3 ns (−2.6%), same digest. Two lessons. The first SIMD version
+executed 7% more instructions than the scalar loop it replaced: two library `memmove`
+calls per insert even for zero bytes, a counting loop for short ladders, and
+`__builtin_popcount`, which on baseline x86-64 (no `-mpopcnt`) is a call into libgcc of
+about 20 instructions. Because the keys ascend, the "below" mask of a chunk is always a run
+of low bits, so the count is the number of trailing ones: `ctz(~mask)`, a single `bsf`.
+And the gain depends on prefetching the key line in the second stage: without it the
+search waits for that line and the SIMD ladder is slower than the scalar one.
+`tests/test_equivalence.cpp` checks it against the old ladder (kept verbatim in
+`tests/reference/itch_ladder_v1.hpp`) on 1.8 M operations on both sides, including prices
+at 0 and 2^32 − 1.
+
+Together, on the full day, same runner, same digest: **72.6 → 55.3 ns/message (−23.8%)**
+against the previous version (hash table, scalar ladder).
+
+### Tried on the real day and dropped
+
+All measured with the A/B workflow; none changed the digest.
+
+| Idea | Result on the runner |
+|---|---|
+| Prefetch the top 16 levels of each ladder (4 lines) instead of the best one | 44.6 → 46.3 ns: worse (−11% on the Intel VM: the gain did not carry over) |
+| Book aligned to 64 bytes, both lines prefetched | 46.3 → 45.5: within noise |
+| Book compacted to one 64-byte line (16-byte level vectors, symbol in a second line) | 57.1 → 57.8: no gain |
+| Prefetch only the side the message touches (side from the add, or from the order slot) | worse on the VM: the extra slot load costs more than half the prefetches save |
+| Branchless count over the last 8 levels instead of an early-exit scan | within noise on both machines |
+| Prefetch distance 16 or 32 instead of 8 | within 1% (8 stays the default) |
+| No second prefetch stage (best levels) | 2-3% slower: kept |
+
+The ladder prefetch result is a reminder to measure on the target: on the Intel VM it
+looked like an 11% win, consistent across runs; on the AMD runner it is a small loss.
+
+### Bugs found on the way
+
+- **Reference 2^64 − 1** (both tables, already in the published code): ref + 1 wrapped to 0,
+  the empty-slot marker. A delete for that reference "found" an empty slot, decremented the
+  live-order count and reported a book mismatch; an add created an order no lookup could
+  find. The fuzzer never produced it; the differential test against the new table did,
+  within seconds. References that do not fit the 47-bit key are now rejected up front.
+- **Order book price overflow** (crypto engine): `price - base` was computed before the range
+  check, so a corrupted market data packet with a price near INT64_MIN overflowed (undefined
+  behaviour) and could wrap into the window. Found by a new fuzz target for the whole
+  engine (`fuzz/fuzz_engine.cpp`: arbitrary market data, execution reports, resets and
+  kills; checks that the incremental PnL always equals a full recomputation). The check is
+  now an overflow-checked subtraction, and window bases outside ±2^40 are ignored.
+- The full day also ran under ASan and UBSan with both tables: clean, same digest.
