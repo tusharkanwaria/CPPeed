@@ -76,6 +76,8 @@ add_test(NAME cpeed_itch_tests COMMAND cpeed_itch_tests)
 add_executable(cpeed_hotpath apps/cpeed_hotpath.cpp)
 target_link_libraries(cpeed_hotpath PRIVATE cpeed)
 
+# Reference-number study of a real ITCH day (docs/LATENCY.md, section 8).
+add_executable(itch_refs tools/itch_refs.cpp)
 add_executable(cpeed_venue apps/cpeed_venue.cpp)
 target_link_libraries(cpeed_venue PRIVATE cpeed)
 add_executable(cpeed_t2t apps/cpeed_t2t.cpp)

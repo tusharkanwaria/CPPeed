@@ -1,0 +1,3 @@
+hash22-old-default=variants/base/cpeed_itch,--table,hash,--orders,4194304,--prefetch,8
+direct-pf8=variants/base/cpeed_itch,--prefetch,8
+direct-pf16=variants/base/cpeed_itch,--prefetch,16

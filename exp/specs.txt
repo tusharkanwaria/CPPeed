@@ -1,0 +1,10 @@
+hash22-old-default=variants/base/cpeed_itch,--table,hash,--orders,4194304,--prefetch,8
+direct-pf8=variants/base/cpeed_itch,--prefetch,8
+direct-pf16=variants/base/cpeed_itch,--prefetch,16
+direct-pf16-nolevels=variants/base/cpeed_itch,--prefetch,16,--prefetch-levels,0
+direct-pf16-levels8=variants/base/cpeed_itch,--prefetch,16,--prefetch-levels,8
+direct-pf32-levels8=variants/base/cpeed_itch,--prefetch,32,--prefetch-levels,8
+direct-2^23-pf16=variants/base/cpeed_itch,--orders,8388608,--prefetch,16
+direct-2^25-pf16=variants/base/cpeed_itch,--orders,33554432,--prefetch,16
+book64-pf16=variants/b64/cpeed_itch,--prefetch,16
+book64-ladder4-pf16=variants/b64l4/cpeed_itch,--prefetch,16

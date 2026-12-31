@@ -1,15 +1,20 @@
 // Every hot-path rewrite against the code it replaced (tests/reference/*_v1.hpp, kept
 // verbatim): the optimised parsers, risk check and feed handler must give exactly the
-// same answers on millions of random, mutated and edge-case inputs. (The order book is
-// checked against a model in test_main.cpp; whole-system decisions in
-// scripts/same_decisions.sh.)
+// same answers on millions of random, mutated and edge-case inputs. The direct-mapped
+// ITCH order table is checked the same way against the hash table it replaced (still in
+// the library: it is the side table). (The crypto order book is checked against a model
+// in test_main.cpp; whole-system decisions in scripts/same_decisions.sh.)
+#include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <random>
+#include <tuple>
 #include <string>
 #include <vector>
 #include "cpeed/binance/messages.hpp"
 #include "cpeed/decimal.hpp"
 #include "cpeed/feed_handler.hpp"
+#include "cpeed/itch/book.hpp"
 #include "cpeed/risk.hpp"
 #include "reference/engine_v1.hpp"
 #include "reference/parsers_v1.hpp"
@@ -253,15 +258,243 @@ void test_feed_handler() {
 
 }  // namespace
 
+
+namespace {
+
+// Reference numbers drawn the ways a feed (or garbage) can produce them.
+struct RefSource {
+    RefSource(std::mt19937_64& r, int m) : rng(r), mode(m) {}
+    std::mt19937_64& rng;
+    int mode;
+    std::uint64_t next = 1000;
+    std::vector<std::uint64_t> recent;
+
+    std::uint64_t fresh() {
+        switch (mode) {
+            case 0: return next++;                                  // NASDAQ: increasing
+            case 1: return next += 1 + rng() % 3;                    // increasing with gaps
+            case 2: return rng() % 4096;                             // small range: collisions, out of order
+            case 3: return (rng() % 2) ? next++ : next - rng() % 5000;  // mostly increasing, some late
+            default: {
+                const std::uint64_t edge[] = {0, 1, OrderKeyMaxRef() - 1, OrderKeyMaxRef(), OrderKeyMaxRef() + 1, ~0ull,
+                                              ~0ull - 1, 1ull << 47, (1ull << 47) - 2};
+                return (rng() % 4) ? rng() % 100000 : edge[rng() % 9];
+            }
+        }
+    }
+    static std::uint64_t OrderKeyMaxRef() { return itch::OrderKey::kRefMask - 1; }
+    std::uint64_t existing_or_not() {
+        if (!recent.empty() && rng() % 8) return recent[rng() % recent.size()];
+        return fresh();
+    }
+    void remember(std::uint64_t r) {
+        if (recent.size() < 20000) recent.push_back(r);
+        else recent[rng() % recent.size()] = r;
+    }
+};
+
+template <class T>
+std::vector<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t>> contents(const T& t) {
+    std::vector<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t>> v;
+    t.for_each([&](const itch::OrderSlot& s) { v.emplace_back(s.key, s.price, s.shares); });
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void test_order_table() {
+    std::mt19937_64 rng(11);
+    int diff = 0;
+    std::uint64_t moved = 0, inserted = 0;
+    for (int trial = 0; trial < 400; ++trial) {
+        const std::size_t cap = std::size_t{16} << (trial % 9);  // 16 .. 4096 slots: plenty of laps
+        itch::OrderTable direct(cap, sys::PageMode::Small);
+        itch::HashOrderTable hash(64, sys::PageMode::Small);
+        RefSource refs(rng, trial % 5);
+        for (int op = 0; op < 4000; ++op) {
+            const std::uint64_t r = refs.existing_or_not();
+            switch (rng() % 4) {
+                case 0:
+                case 1: {
+                    const auto loc = static_cast<std::uint16_t>(rng());
+                    const bool sell = rng() & 1;
+                    const auto px = static_cast<std::uint32_t>(rng()), sh = static_cast<std::uint32_t>(rng() % 1000 + 1);
+                    const bool a = direct.insert(r, loc, sell, px, sh), b = hash.insert(r, loc, sell, px, sh);
+                    diff += a != b;
+                    inserted += a;
+                    if (a) refs.remember(r);
+                    break;
+                }
+                case 2: {  // erase
+                    auto* a = direct.find(r);
+                    auto* b = hash.find(r);
+                    diff += (a == nullptr) != (b == nullptr);
+                    if (a && b) {
+                        diff += a->key != b->key || a->price != b->price || a->shares != b->shares;
+                        direct.erase(a);
+                        hash.erase(b);
+                    }
+                    break;
+                }
+                default: {  // modify in place
+                    auto* a = direct.find(r);
+                    auto* b = hash.find(r);
+                    diff += (a == nullptr) != (b == nullptr);
+                    if (a && b) {
+                        diff += a->key != b->key || a->price != b->price || a->shares != b->shares;
+                        a->shares = b->shares = static_cast<std::uint32_t>(rng());
+                    }
+                }
+            }
+            diff += direct.size() != hash.size();
+        }
+        diff += contents(direct) != contents(hash);
+        moved += direct.moved_aside();
+    }
+    std::printf("  order table: %llu inserts, %llu moved to the side table, %d differences\n",
+                static_cast<unsigned long long>(inserted), static_cast<unsigned long long>(moved), diff);
+    CHECK(diff == 0);
+    CHECK(moved > 10'000);  // the side table is exercised, not just the window
+}
+
+// Records every callback, in order.
+struct Recorder {
+    std::vector<std::uint64_t>* out;
+    void on_top(std::uint16_t loc, const itch::Book& b, std::uint64_t ts) {
+        out->insert(out->end(), {1, loc, ts, b.bids.empty() ? 0 : b.bids.best().price, b.asks.empty() ? 0 : b.asks.best().price,
+                                 b.bids.empty() ? 0 : b.bids.best().shares, b.asks.empty() ? 0 : b.asks.best().shares});
+    }
+    void on_trade(std::uint16_t loc, const itch::Book&, std::uint32_t px, std::uint64_t sh, char side, std::uint64_t ts) {
+        out->insert(out->end(), {2, loc, px, sh, static_cast<std::uint64_t>(side), ts});
+    }
+};
+
+template <class B>
+std::vector<std::uint64_t> book_state(const B& b, std::uint16_t locates) {
+    std::vector<std::uint64_t> v;
+    for (std::uint16_t loc = 0; loc < locates; ++loc) {
+        const itch::Book& k = b.book(loc);
+        for (std::size_t i = 0; i < k.bids.depth(); ++i) v.insert(v.end(), {loc, 0, k.bids.level(i).price, k.bids.level(i).orders, k.bids.level(i).shares});
+        for (std::size_t i = 0; i < k.asks.depth(); ++i) v.insert(v.end(), {loc, 1, k.asks.level(i).price, k.asks.level(i).orders, k.asks.level(i).shares});
+        v.insert(v.end(), {k.volume, k.notional, k.trades, k.last_price});
+    }
+    const auto& s = b.stats();
+    v.insert(v.end(), {s.unknown_ref, s.duplicate_ref, s.over_execution, s.missing_level, s.crossed_updates, s.top_changes});
+    return v;
+}
+
+void test_itch_books() {
+    std::mt19937_64 rng(12);
+    int diff = 0;
+    std::uint64_t events = 0;
+    for (int trial = 0; trial < 120; ++trial) {
+        std::vector<std::uint64_t> ea, eb;
+        auto a = std::make_unique<itch::MarketBooks<Recorder, itch::OrderTable>>(std::size_t{16} << (trial % 8), sys::PageMode::Small, Recorder{&ea});
+        auto b = std::make_unique<itch::MarketBooks<Recorder, itch::HashOrderTable>>(64, sys::PageMode::Small, Recorder{&eb});
+        RefSource refs(rng, trial % 5);
+        constexpr std::uint16_t kLocs = 8;
+        std::uint64_t ts = 0;
+        auto both = [&](const auto& m) {
+            a->on(m);
+            b->on(m);
+        };
+        for (int op = 0; op < 5000; ++op) {
+            ts += rng() % 1000;
+            const auto loc = static_cast<std::uint16_t>(rng() % kLocs);
+            const auto px = static_cast<std::uint32_t>(10000 + rng() % 40 * 100);
+            const auto sh = static_cast<std::uint32_t>(rng() % 500 + (rng() % 50 == 0 ? 0 : 1));
+            switch (rng() % 9) {
+                case 0:
+                case 1:
+                case 2: {
+                    itch::AddOrder m{};
+                    m.locate = loc;
+                    m.timestamp = ts;
+                    m.ref = refs.fresh();
+                    m.side = (rng() & 1) ? 'S' : 'B';
+                    m.shares = sh;
+                    m.price = px;
+                    both(m);
+                    refs.remember(m.ref);
+                    break;
+                }
+                case 3: {
+                    itch::OrderExecuted m{};
+                    m.timestamp = ts;
+                    m.ref = refs.existing_or_not();
+                    m.shares = sh;
+                    both(m);
+                    break;
+                }
+                case 4: {
+                    itch::OrderExecutedWithPrice m{};
+                    m.timestamp = ts;
+                    m.ref = refs.existing_or_not();
+                    m.shares = sh;
+                    m.price = px;
+                    m.printable = (rng() & 1) ? 'Y' : 'N';
+                    both(m);
+                    break;
+                }
+                case 5: {
+                    itch::OrderCancel m{};
+                    m.timestamp = ts;
+                    m.ref = refs.existing_or_not();
+                    m.shares = sh;
+                    both(m);
+                    break;
+                }
+                case 6: {
+                    itch::OrderDelete m{};
+                    m.timestamp = ts;
+                    m.ref = refs.existing_or_not();
+                    both(m);
+                    break;
+                }
+                case 7: {
+                    itch::OrderReplace m{};
+                    m.timestamp = ts;
+                    m.old_ref = refs.existing_or_not();
+                    m.new_ref = (rng() % 10) ? refs.fresh() : refs.existing_or_not();
+                    m.shares = sh;
+                    m.price = px;
+                    both(m);
+                    refs.remember(m.new_ref);
+                    break;
+                }
+                default: {
+                    itch::Trade m{};
+                    m.locate = loc;
+                    m.timestamp = ts;
+                    m.shares = sh;
+                    m.price = px;
+                    m.side = 'B';
+                    both(m);
+                }
+            }
+        }
+        diff += ea != eb;
+        diff += book_state(*a, kLocs) != book_state(*b, kLocs);
+        diff += contents(a->orders()) != contents(b->orders());
+        events += ea.size();
+    }
+    std::printf("  ITCH books, direct-mapped vs hash order table: %llu callback values compared, %d differences\n",
+                static_cast<unsigned long long>(events), diff);
+    CHECK(diff == 0);
+}
+
+}  // namespace
+
 int main() {
     test_decimal();
     test_messages();
     test_risk();
     test_feed_handler();
+    test_order_table();
+    test_itch_books();
     if (failures) {
         std::printf("%d check(s) failed\n", failures);
         return 1;
     }
-    std::puts("equivalence tests passed: fast parsers, risk check and feed handler match the code they replaced");
+    std::puts("equivalence tests passed: fast parsers, risk check and feed handler and order table match the code they replaced");
     return 0;
 }

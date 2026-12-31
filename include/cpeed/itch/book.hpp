@@ -3,11 +3,12 @@
 // price levels per side.
 //
 // Layout choices (see docs/LATENCY.md for measurements):
-//  * Orders live in one open-addressing hash table keyed by order reference number:
-//    16-byte slots (four per cache line), linear probing, backward-shift deletion (no
-//    tombstones), allocated up front on huge pages. ITCH E/X/D/U messages carry only the
-//    reference number, so this lookup is the main cost of a message, and usually a
-//    cache miss: the caller can prefetch the next message's slot.
+//  * Orders live in a table indexed directly by order reference number (16-byte slots,
+//    four per cache line, allocated up front on huge pages), with a hash table on the
+//    side for the few orders that outlive their slot. ITCH E/X/D/U messages carry only
+//    the reference number, so this lookup is the main cost of a message; references are
+//    increasing and most orders are short-lived, so the slot is usually still in cache.
+//    The caller can also prefetch the next messages' slots.
 //  * Books are indexed directly by the 16-bit stock locate code in the message header:
 //    no symbol hashing on the hot path.
 //  * Each side is a vector of price levels sorted so the best level is at the back.
@@ -109,30 +110,50 @@ struct Book {
     bool crossed() const { return !bids.empty() && !asks.empty() && bids.best().price >= asks.best().price; }
 };
 
-// Order reference number -> (locate, side, price, open shares).
-class OrderTable {
-public:
-    struct Slot {
-        std::uint64_t key;  // ref+1 (bits 0-46) | sell (bit 47) | locate (bits 48-63); 0 = empty
-        std::uint32_t price;
-        std::uint32_t shares;
-    };
-    static_assert(sizeof(Slot) == 16);
+// Order reference number -> (locate, side, price, open shares): one 16-byte slot.
+struct OrderSlot {
+    std::uint64_t key;  // ref+1 (bits 0-46) | sell (bit 47) | locate (bits 48-63); 0 = empty
+    std::uint32_t price;
+    std::uint32_t shares;
+};
+static_assert(sizeof(OrderSlot) == 16);
+
+struct OrderKey {
+    using Slot = OrderSlot;
+    // 16.7 M slots, 256 MB: measured fastest on a full NASDAQ day (docs/LATENCY.md, section 8).
+    static constexpr std::size_t kDefaultSlots = std::size_t{1} << 24;
     static constexpr unsigned kRefBits = 47;
     static constexpr std::uint64_t kRefMask = (1ull << kRefBits) - 1;
+
+    static std::uint64_t ref(const Slot& s) { return (s.key & kRefMask) - 1; }
+    static std::uint16_t locate(const Slot& s) { return static_cast<std::uint16_t>(s.key >> 48); }
+    static bool sell(const Slot& s) { return (s.key >> kRefBits) & 1u; }
+    // ref + 1 must fit in 47 bits and not be 0 (the empty-slot marker). Without this
+    // check reference 2^64 - 1 wrapped to 0 and "found" an empty slot: a delete for it
+    // corrupted the live-order count, an add created an order no lookup could see.
+    static bool valid(std::uint64_t ref) { return ref < kRefMask; }
+    static std::uint64_t pack(std::uint64_t tag, std::uint16_t locate, bool sell) {
+        return tag | (static_cast<std::uint64_t>(sell) << kRefBits) | (static_cast<std::uint64_t>(locate) << 48);
+    }
+};
+
+// Open-addressing hash table: Fibonacci hash, linear probing, backward-shift deletion
+// (no tombstones), allocated up front. Works for any reference numbers. On its own it
+// was the order table until the direct-mapped one below replaced it; it is still the
+// side table of that one, and `cpeed_itch --table hash` uses it alone for comparison.
+class HashOrderTable : public OrderKey {
+public:
     static constexpr double kMaxLoad = 0.5;
 
-    explicit OrderTable(std::size_t capacity = 1u << 22, sys::PageMode pages = sys::PageMode::Auto) : pages_(pages) {
+    explicit HashOrderTable(std::size_t capacity = 1u << 22, sys::PageMode pages = sys::PageMode::Auto) : pages_(pages) {
         std::size_t cap = 16;
         while (cap < capacity) cap <<= 1;
         allocate(cap);
     }
 
-    static std::uint64_t ref(const Slot& s) { return (s.key & kRefMask) - 1; }
-    static std::uint16_t locate(const Slot& s) { return static_cast<std::uint16_t>(s.key >> 48); }
-    static bool sell(const Slot& s) { return (s.key >> kRefBits) & 1u; }
-
     Slot* find(std::uint64_t ref) {
+        if (!valid(ref)) [[unlikely]]
+            return nullptr;
         const std::uint64_t tag = ref + 1;
         for (std::size_t i = home(tag);; i = (i + 1) & mask_) {
             Slot& s = slots_[i];
@@ -145,18 +166,27 @@ public:
 
     // False if the reference is already live or does not fit in 47 bits.
     bool insert(std::uint64_t ref, std::uint16_t locate, bool sell, std::uint32_t price, std::uint32_t shares) {
-        const std::uint64_t tag = ref + 1;
-        if (tag > kRefMask) [[unlikely]]
+        if (!valid(ref)) [[unlikely]]
             return false;
+        const std::uint64_t tag = ref + 1;
         if (size_ + 1 > limit_) [[unlikely]]
             grow();
         std::size_t i = home(tag);
         for (; slots_[i].key != 0; i = (i + 1) & mask_)
             if ((slots_[i].key & kRefMask) == tag) return false;
-        slots_[i] = {tag | (static_cast<std::uint64_t>(sell) << kRefBits) | (static_cast<std::uint64_t>(locate) << 48), price,
-                     shares};
+        slots_[i] = {pack(tag, locate, sell), price, shares};
         if (++size_ > peak_) peak_ = size_;
         return true;
+    }
+
+    // A slot whose reference the caller knows is not in this table.
+    void insert_new(const Slot& slot) {
+        if (size_ + 1 > limit_) [[unlikely]]
+            grow();
+        std::size_t i = home(slot.key & kRefMask);
+        while (slots_[i].key != 0) i = (i + 1) & mask_;
+        slots_[i] = slot;
+        if (++size_ > peak_) peak_ = size_;
     }
 
     // Linear-probing deletion by backward shift: later entries of the cluster move into
@@ -220,6 +250,124 @@ private:
     unsigned shift_{64};
 };
 
+// The order table: direct-mapped by reference number, slot = (ref + 1) mod C.
+//
+// NASDAQ hands out reference numbers in increasing order as orders arrive, and most
+// orders are cancelled, executed or replaced soon after: the order a message touches was
+// usually added a few thousand references ago. A hash spreads those recent orders across
+// the whole table, so nearly every lookup is a cache miss. Indexing by the reference
+// itself keeps them together: adds write consecutive slots, and lookups land in the
+// last few hundred kilobytes of slots, which are still in cache. A lookup is one load
+// and compare, a delete is one store, and there is no probing.
+//
+// An order still live when its slot comes round again (C references later) moves to a
+// hash table on the side; so does anything arriving out of order. The side table can
+// only hold a reference if some reference at least C larger has been inserted (an order
+// is moved aside only by a newer one in its slot, which is at least C larger), so a miss
+// in the window costs nothing extra until then: unknown references and adds of new ones
+// never touch the side table on a normal day. Any sequence of references gives the same
+// results as the hash table alone; only the speed depends on them being increasing.
+class OrderTable : public OrderKey {
+public:
+    // `capacity` slots in the window (rounded up to a power of two), a quarter of that in
+    // the side table. The side table holds the long-lived orders (on 30 Jan 2019 with
+    // 2^24 slots: up to 1.4 M of 1.7 M live orders), so it is sized up front: growing it
+    // is a rehash in the middle of the day (milliseconds).
+    explicit OrderTable(std::size_t capacity = kDefaultSlots, sys::PageMode pages = sys::PageMode::Auto)
+        : side_(std::max<std::size_t>(capacity / 4, 16), pages) {
+        std::size_t cap = 16;
+        while (cap < capacity) cap <<= 1;
+        mem_ = sys::PageBuffer::allocate(cap * sizeof(Slot), pages);
+        if (!mem_) mem_ = sys::PageBuffer::allocate(cap * sizeof(Slot), sys::PageMode::Small);
+        slots_ = static_cast<Slot*>(mem_.data());
+        mask_ = cap - 1;
+    }
+
+    Slot* find(std::uint64_t ref) {
+        if (!valid(ref)) [[unlikely]]
+            return nullptr;
+        const std::uint64_t tag = ref + 1;
+        Slot& s = slots_[tag & mask_];
+        if ((s.key & kRefMask) == tag) [[likely]]
+            return &s;
+        return may_be_aside(tag) ? side_.find(ref) : nullptr;
+    }
+
+    [[gnu::always_inline]] void prefetch(std::uint64_t ref) const { __builtin_prefetch(&slots_[(ref + 1) & mask_], 1, 3); }
+
+    // False if the reference is already live or does not fit in 47 bits.
+    bool insert(std::uint64_t ref, std::uint16_t locate, bool sell, std::uint32_t price, std::uint32_t shares) {
+        if (!valid(ref)) [[unlikely]]
+            return false;
+        const std::uint64_t tag = ref + 1;
+        Slot& s = slots_[tag & mask_];
+        const std::uint64_t held = s.key & kRefMask;
+        if (held == tag) return false;
+        if (held > tag) [[unlikely]]  // older than the slot's order: it goes aside
+            return insert_aside(ref, locate, sell, price, shares);
+        if (may_be_aside(tag) && side_.find(ref)) [[unlikely]]
+            return false;
+        if (held != 0) [[unlikely]] {  // the slot's order is still live a full lap later
+            side_.insert_new(s);
+            ++moved_aside_;
+            --in_window_;
+        }
+        s = {pack(tag, locate, sell), price, shares};
+        if (tag > max_tag_) max_tag_ = tag;
+        ++in_window_;
+        note_size();
+        return true;
+    }
+
+    // Invalidates pointers into the side table, not into the window.
+    void erase(Slot* s) {
+        const auto offset = reinterpret_cast<std::uintptr_t>(s) - reinterpret_cast<std::uintptr_t>(slots_);
+        if (offset <= mask_ * sizeof(Slot)) [[likely]] {
+            s->key = 0;
+            --in_window_;
+        } else {
+            side_.erase(s);
+        }
+    }
+
+    template <class F>
+    void for_each(F&& f) const {
+        for (std::size_t i = 0; i <= mask_; ++i)
+            if (slots_[i].key) f(slots_[i]);
+        side_.for_each(f);
+    }
+
+    std::size_t size() const { return in_window_ + side_.size(); }
+    std::size_t peak() const { return peak_; }
+    std::size_t capacity() const { return mask_ + 1; }
+    std::size_t rehashes() const { return side_.rehashes(); }
+    const sys::PageBuffer& memory() const { return mem_; }
+    const HashOrderTable& side() const { return side_; }
+    std::size_t moved_aside() const { return moved_aside_; }
+
+private:
+    bool may_be_aside(std::uint64_t tag) const { return side_.size() != 0 && tag + mask_ < max_tag_; }
+
+    [[gnu::noinline]] bool insert_aside(std::uint64_t ref, std::uint16_t locate, bool sell, std::uint32_t price,
+                                        std::uint32_t shares) {
+        if (!side_.insert(ref, locate, sell, price, shares)) return false;
+        ++moved_aside_;
+        note_size();
+        return true;
+    }
+
+    void note_size() {
+        const std::size_t n = in_window_ + side_.size();
+        if (n > peak_) peak_ = n;
+    }
+
+    HashOrderTable side_;
+    sys::PageBuffer mem_;
+    Slot* slots_{nullptr};
+    std::size_t mask_{0}, in_window_{0}, peak_{0}, moved_aside_{0};
+    std::uint64_t max_tag_{0};
+};
+
 struct BookStats {
     std::uint64_t unknown_ref{};      // E/X/D/U for an order not in the book
     std::uint64_t duplicate_ref{};    // add of a reference that is already live
@@ -246,13 +394,13 @@ inline constexpr std::array<std::uint8_t, 256> kPrefetchKind = [] {
     return k;
 }();
 
-template <class Listener = NoListener>
+template <class Listener = NoListener, class Table = OrderTable>
 class MarketBooks {
 public:
     static constexpr std::size_t kLocates = 65536;
     static constexpr std::size_t kReserveLevels = 64;
 
-    explicit MarketBooks(std::size_t order_capacity = 1u << 22, sys::PageMode pages = sys::PageMode::Auto,
+    explicit MarketBooks(std::size_t order_capacity = OrderKey::kDefaultSlots, sys::PageMode pages = sys::PageMode::Auto,
                          Listener listener = {})
         : orders_(order_capacity, pages), books_(kLocates), listener_(std::move(listener)) {}
 
@@ -283,13 +431,13 @@ public:
     void on(const OrderDelete& m) { reduce(m.ref, ~0u, 0, false, false, m.timestamp); }
 
     void on(const OrderReplace& m) {
-        OrderTable::Slot* s = orders_.find(m.old_ref);
+        typename Table::Slot* s = orders_.find(m.old_ref);
         if (!s) [[unlikely]] {
             ++stats_.unknown_ref;
             return;
         }
-        const std::uint16_t loc = OrderTable::locate(*s);
-        const bool sell = OrderTable::sell(*s);
+        const std::uint16_t loc = Table::locate(*s);
+        const bool sell = Table::sell(*s);
         const std::uint32_t price = s->price, shares = s->shares;
         orders_.erase(s);
         Book& b = books_[loc];
@@ -343,7 +491,7 @@ public:
         return 0;
     }
     const BookStats& stats() const { return stats_; }
-    const OrderTable& orders() const { return orders_; }
+    const Table& orders() const { return orders_; }
     Listener& listener() { return listener_; }
 
 private:
@@ -356,7 +504,7 @@ private:
 
     void reduce(std::uint64_t ref, std::uint32_t shares, std::uint32_t exec_price, bool execution, bool printable,
                 std::uint64_t ts) {
-        OrderTable::Slot* s = orders_.find(ref);
+        typename Table::Slot* s = orders_.find(ref);
         if (!s) [[unlikely]] {
             ++stats_.unknown_ref;
             return;
@@ -365,8 +513,8 @@ private:
             if (shares != ~0u) ++stats_.over_execution;
             shares = s->shares;
         }
-        const std::uint16_t loc = OrderTable::locate(*s);
-        const bool sell = OrderTable::sell(*s);
+        const std::uint16_t loc = Table::locate(*s);
+        const bool sell = Table::sell(*s);
         const std::uint32_t price = s->price;
         s->shares -= shares;
         const bool gone = s->shares == 0;
@@ -404,7 +552,7 @@ private:
         listener_.on_top(loc, b, ts);
     }
 
-    OrderTable orders_;
+    Table orders_;
     std::vector<Book> books_;
     BookStats stats_{};
     Listener listener_;
