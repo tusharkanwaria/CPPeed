@@ -60,7 +60,7 @@
     <ul class="features">
       <li><strong>NASDAQ TotalView-ITCH 5.0 feed handler.</strong> Rebuilds the order book of every symbol from a full trading day, 368 million messages for 8,713 symbols, at 18.1 million messages per second on one core; 49 ns per message at the median. <span class="ref">See 2.</span></li>
       <li><strong>Tick-to-trade loop.</strong> MoldUDP64 multicast on two lines with arbitration and retransmission, full-market books, a taker rule with order-rate limits, and OUCH 4.2 orders over SoupBinTCP: 1.9 µs from the kernel's receive timestamp to the order's <code>send()</code>.</li>
-      <li><strong>Matching engine.</strong> Price-time priority on many instruments: limit, market and IOC orders, partial fills, cancel and replace. A fill in 24 ns, 8.4 million commands per second in a mixed session, 3.7 times the textbook <code>std::map</code> design.</li>
+      <li><strong>Matching engine.</strong> Price-time priority on many instruments: limit, market and IOC orders, partial fills, cancel and replace. A fill in 19 ns, 12.8 million commands per second in a mixed session, 4 times the textbook <code>std::map</code> design.</li>
       <li><strong>A venue to trade against.</strong> The engine behind OUCH order entry, publishing its own ITCH on A/B multicast lines; the trading client's orders rest, trade and appear on the feed.</li>
       <li><strong>Hourly VWAP from ITCH.</strong> Per symbol and hour, prints as NASDAQ defines them, broken trades taken back out, exact integer sums.</li>
       <li><strong>Checked against reference implementations.</strong> Differential tests and fuzzers for every parser and both engines; ASan, UBSan and TSan; GCC and Clang in CI. <span class="ref">See 4.</span></li>
@@ -144,15 +144,15 @@
       <tr><td>Wire to wire at the venue<span class="cond">ITCH packet out to OUCH order in, both through the loopback stack</span></td><td class="num">6.2 µs</td><td class="num">43 µs</td><td class="num"></td></tr>
     </tbody>
     <tbody>
-      <tr><th colspan="4" scope="rowgroup">Matching engine: 2-vCPU cloud VM, Intel Xeon 2.3 GHz</th></tr>
-      <tr><td>Limit order that fills one resting order</td><td class="num">24 ns</td><td class="num">25 ns</td><td class="num"></td></tr>
-      <tr><td>Passive add and cancel, the pair<span class="cond">16,384 orders resting</span></td><td class="num">30 ns</td><td class="num">43 ns</td><td class="num"></td></tr>
-      <tr><td>Cancel<span class="cond">random order, 65,536 resting</span></td><td class="num">31 ns</td><td class="num">139 ns</td><td class="num"></td></tr>
-      <tr><td>Replace to a new price<span class="cond">65,536 resting</span></td><td class="num">73 ns</td><td class="num">153 ns</td><td class="num"></td></tr>
-      <tr><td>Market order sweeping 16 orders on 4 levels</td><td class="num">101 ns</td><td class="num">118 ns</td><td class="num"></td></tr>
-      <tr><td>Mixed session, 16 books<span class="cond">4 M commands: limit, market, cancel, replace</span></td><td class="num">66 ns</td><td class="num">501 ns</td><td class="num">8.4 M/s</td></tr>
-      <tr><td>The same, publishing ITCH 5.0</td><td class="num">118 ns</td><td class="num">557 ns</td><td class="num">6.4 M/s</td></tr>
-      <tr><td>The same commands, textbook design<span class="cond"><code>std::map</code> of <code>std::deque</code> per side, hash map of orders</span></td><td class="num">250 ns</td><td class="num">1,391 ns</td><td class="num">2.3 M/s</td></tr>
+      <tr><th colspan="4" scope="rowgroup">Matching engine: GitHub runner, Intel Xeon 6973P-C 2.6 GHz</th></tr>
+      <tr><td>Limit order that fills one resting order</td><td class="num">19 ns</td><td class="num">20 ns</td><td class="num"></td></tr>
+      <tr><td>Passive add and cancel, the pair<span class="cond">16,384 orders resting</span></td><td class="num">25 ns</td><td class="num">26 ns</td><td class="num"></td></tr>
+      <tr><td>Cancel<span class="cond">random order, 65,536 resting</span></td><td class="num">26 ns</td><td class="num">160 ns</td><td class="num"></td></tr>
+      <tr><td>Replace to a new price<span class="cond">65,536 resting</span></td><td class="num">68 ns</td><td class="num">129 ns</td><td class="num"></td></tr>
+      <tr><td>Market order sweeping 16 orders on 4 levels</td><td class="num">77 ns</td><td class="num">98 ns</td><td class="num"></td></tr>
+      <tr><td>Mixed session, 16 books<span class="cond">4 M commands: limit, market, cancel, replace</span></td><td class="num">52 ns</td><td class="num">283 ns</td><td class="num">12.8 M/s</td></tr>
+      <tr><td>The same, publishing ITCH 5.0</td><td class="num">86 ns</td><td class="num">394 ns</td><td class="num">9.1 M/s</td></tr>
+      <tr><td>The same commands, textbook design<span class="cond"><code>std::map</code> of <code>std::deque</code> per side, hash map of orders</span></td><td class="num">191 ns</td><td class="num">935 ns</td><td class="num">3.2 M/s</td></tr>
     </tbody>
   </table>
   </div>

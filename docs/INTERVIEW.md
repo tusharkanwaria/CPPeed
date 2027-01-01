@@ -27,8 +27,8 @@ Notes for presenting CPPeed on a CV and in interviews for low-latency / quant de
   parsing, multiply instead of divide), order book worst case 3×, engine 1.3×.
 - Built the exchange side: a price-time matching engine (limit, market, IOC, cancel,
   replace; 32-byte order nodes with the slot encoded in the order id, intrusive FIFO
-  levels, a two-level bitmap for the next price): 24 ns per fill, 8.4 M commands/s on a
-  mixed 16-book session, 3.7× a `std::map`/`std::deque` book; 0 differences from a
+  levels, a two-level bitmap for the next price): 19 ns per fill, 12.8 M commands/s on a
+  mixed 16-book session, 4.0× a `std::map`/`std::deque` book; 0 differences from a
   reference engine over 2 M commands. It runs the venue: OUCH orders in, its own ITCH out
   on A/B multicast.
 - Also: a deterministic trading engine (~50 ns market data to decision), a Binance
@@ -99,7 +99,7 @@ engine's ITCH output is read back by the feed handler, which must rebuild the sa
 
 **Where is its tail latency from?**
 Cache misses, not code paths: on a mixed session every kind of command has a p99 around
-400–600 ns on the VM. An insert touches the node of the order ahead of it in the queue, a
+400–600 ns on the VM (200–300 ns on the CI runner). An insert touches the node of the order ahead of it in the queue, a
 cancel both neighbours, all in a 6 MB pool; a level layout with contiguous orders would
 move memory on every cancel instead. Not tried yet, and I would measure before claiming.
 

@@ -41,10 +41,10 @@ library, namespace and binaries use the short name `cpeed`.
 | Packet in user space → order `send()` (arbitration, ITCH, book, decision, OUCH) | ~450 ns | ~1.1 µs |
 | Venue: ITCH packet out → OUCH order in (wire to wire on the host) | 6.2 µs | 43 µs |
 
-| Matching engine ([docs/EXCHANGE.md](docs/EXCHANGE.md), 2-vCPU VM) | |
+| Matching engine ([docs/EXCHANGE.md](docs/EXCHANGE.md); GitHub runner, Intel Xeon 6973P-C) | |
 |---|---|
-| A fill / a cancel / a market order sweeping 16 orders, p50 | **24 ns** / 31 ns / 101 ns |
-| Mixed session: 4 M commands on 16 books holding 65,536 orders | **8.4 M commands/s**; 3.7× a `std::map` + `std::deque` book on the same commands |
+| A fill / a cancel / a market order sweeping 16 orders, p50 | **19 ns** / 26 ns / 77 ns |
+| Mixed session: 4 M commands on 16 books holding 65,536 orders | **12.8 M commands/s**; 4.0× a `std::map` + `std::deque` book on the same commands |
 | Against a reference engine, every event and queue compared | 2,065,536 commands, **0 differences**; 5 of 5 planted bugs caught |
 | Its ITCH output read back by the feed handler | 4.2 M messages, same books, 0 inconsistencies |
 
