@@ -1,13 +1,23 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/banner-dark.png">
+  <img alt="CPPeed: low-latency trading system in C++20" src="docs/img/banner-light.png">
+</picture>
+
 # CPPeed
 
 [![ci](https://github.com/tusharkanwaria/CPPeed/actions/workflows/ci.yml/badge.svg)](https://github.com/tusharkanwaria/CPPeed/actions/workflows/ci.yml)
 [![itch-day](https://github.com/tusharkanwaria/CPPeed/actions/workflows/itch-day.yml/badge.svg)](https://github.com/tusharkanwaria/CPPeed/actions/workflows/itch-day.yml)
 
+Project page: [tusharkanwaria.github.io/CPPeed](https://tusharkanwaria.github.io/CPPeed/)
+
 A low-latency trading system in C++20. At its centre is a **NASDAQ TotalView-ITCH 5.0 feed
 handler** that rebuilds the order book of every listed symbol from a real trading day, and a
 **tick-to-trade loop**: ITCH over MoldUDP64 multicast with A/B line arbitration and
 retransmission, full-market L3 books, a strategy, and OUCH 4.2 orders over SoupBinTCP,
-measured from the kernel's receive timestamp to the order leaving the process.
+measured from the kernel's receive timestamp to the order leaving the process. On the
+other side, a **matching engine** (price-time priority, limit, market and IOC orders,
+cancel and replace) that runs the venue: it takes OUCH orders, matches them with its
+own order flow and publishes ITCH on the multicast lines.
 
 Around it: a deterministic event-driven engine with an L3 book, OMS and pre-trade risk; a
 Binance market-data adapter and order gateway written from the socket up; a paper exchange
@@ -31,8 +41,15 @@ library, namespace and binaries use the short name `cpeed`.
 | Packet in user space → order `send()` (arbitration, ITCH, book, decision, OUCH) | ~450 ns | ~1.1 µs |
 | Venue: ITCH packet out → OUCH order in (wire to wire on the host) | 6.2 µs | 43 µs |
 
+| Matching engine ([docs/EXCHANGE.md](docs/EXCHANGE.md), 2-vCPU VM) | |
+|---|---|
+| A fill / a cancel / a market order sweeping 16 orders, p50 | **24 ns** / 31 ns / 101 ns |
+| Mixed session: 4 M commands on 16 books holding 65,536 orders | **8.4 M commands/s**; 3.7× a `std::map` + `std::deque` book on the same commands |
+| Against a reference engine, every event and queue compared | 2,065,536 commands, **0 differences**; 5 of 5 planted bugs caught |
+| Its ITCH output read back by the feed handler | 4.2 M messages, same books, 0 inconsistencies |
+
 How each number is measured, what was optimised and what was not:
-[docs/LATENCY.md](docs/LATENCY.md).
+[docs/LATENCY.md](docs/LATENCY.md) and [docs/EXCHANGE.md](docs/EXCHANGE.md).
 
 > **Real orders only on request.** `cpeed_trader` (Binance) defaults to paper trading.
 > Testnet needs testnet keys; real money needs real keys, `--confirm-real-money` and an
@@ -44,7 +61,10 @@ How each number is measured, what was optimised and what was not:
 |---|---|
 | **ITCH 5.0 feed handler** | All 23 message types, zero-copy big-endian decoding, compile-time dispatch (a handler declares `on(const M&)` for what it needs; the rest is dead code). Full-market books: an order table indexed directly by reference number (16-byte slots on huge pages; a hash table on the side for orders that outlive their slot), books indexed by stock locate, price ladders with the best level at the back, two-stage software prefetch for the next messages. |
 | **Market data transport** | MoldUDP64 framing; arbitration of any number of lines (first copy wins, early packets held, duplicates dropped); gaps that the other line does not fill within the arbitration delay are re-requested from the retransmission server; heartbeats reveal losses at the end of a burst. |
-| **Order entry** | OUCH 4.2 (Enter, Cancel; Accepted, Executed, Canceled, Rejected, System Event) over SoupBinTCP 3.0 (login, sequenced/unsequenced data, heartbeats, incremental framing). `cpeed_venue` fills IOC orders against the book it publishes. |
+| **Order entry** | OUCH 4.2 (Enter, Cancel; Accepted, Executed, Canceled, Rejected, System Event) over SoupBinTCP 3.0 (login, sequenced/unsequenced data, heartbeats, incremental framing). |
+| **Matching engine** | Price-time priority on many instruments, each with its own price grid; limit and market, day and IOC; partial fills; cancel in full or in part (keeps priority); replace. Orders in a pool of 32-byte nodes whose slot and generation are encoded in the order id (lookup = one index and one compare; stale ids rejected), each level an intrusive FIFO, a two-level bitmap for the next best price. Events go to a template sink; `ItchOut` publishes them as ITCH 5.0. |
+| **Venue** | `cpeed_venue --exchange N`: the engine generates order flow while its own ITCH goes out on the A/B lines; client OUCH orders trade with it, rest and cancel, and appear on the feed. At the end the books rebuilt from the feed are compared with the engine's. Replay mode publishes a recorded day and fills IOC orders against its top of book. |
+| **Hourly VWAP** | `cpeed_vwap FILE OUT.csv`: per symbol and hour, from the prints NASDAQ defines (E; printable C; P; Q crosses, optional), broken trades (B) taken back out, exact 128-bit sums. A `MarketBooks` listener hook that costs nothing when unused. |
 | **Networking** | Multicast join, `recvmmsg` batches, `SO_TIMESTAMPING` (software and hardware) receive timestamps, `SO_BUSY_POLL`, an epoll loop without `std::function`, an io_uring receive path on raw system calls (`DEFER_TASKRUN`, optional `SQPOLL`), TCP with Nagle and delayed ACKs off. Also: own TLS + HTTP/1.1 + RFC 6455 WebSocket client for Binance. |
 | **Inter-process** | Seqlock (one writer, wait-free readers, payload as relaxed atomic words: no data race) and a single-producer multi-consumer broadcast ring whose slow readers detect overruns instead of stalling the producer; both in POSIX shared memory. |
 | **Logging** | Asynchronous binary logger: the hot path copies a format pointer, a TSC stamp and raw arguments into an SPSC ring (~25 ns); a background thread formats. Format/argument counts checked at compile time. |
@@ -55,7 +75,7 @@ How each number is measured, what was optimised and what was not:
 | **Binance gateway** | Signed REST (HMAC-SHA256), exchange filters, idempotent client order ids, crash recovery from an atomically written state file, unknown-status (`-1007`) resolution, rate limits, balance reconciliation, loss limits. |
 | **Paper exchange** | Fees, order latency, **queue-position model**, depth-walking taker fills, cancel/fill races. |
 | **Backtesting** | Recorded L2 sessions, historical trades and klines; parallel grids; walk-forward and hold-out evaluation; fill markouts. |
-| **Correctness** | ITCH books checked against a reference model and on a full day; libFuzzer targets for every wire parser (ITCH, MoldUDP64, SoupBinTCP/OUCH, Binance JSON) and for the trading engine on arbitrary event streams, with invariant and differential checks; MoldUDP64 recovery under loss, reordering and duplication; end-to-end tests over loopback in all three receive modes; GCC and Clang, ASan/UBSan and TSan, clang-tidy in CI; bit-exact replay of live sessions. |
+| **Correctness** | ITCH books checked against a reference model and on a full day; the matching engine against a reference engine on random, fuzzed and battle-test command streams, its ITCH output replayed into the feed handler; libFuzzer targets for every wire parser (ITCH, MoldUDP64, SoupBinTCP/OUCH, Binance JSON), the trading engine and the matching engine, with invariant and differential checks; MoldUDP64 recovery under loss, reordering and duplication; end-to-end tests over loopback in all three receive modes; GCC and Clang, ASan/UBSan and TSan, clang-tidy in CI; bit-exact replay of live sessions. |
 
 ## Quick start
 
@@ -69,7 +89,11 @@ cmake -B build && cmake --build build -j && ctest --test-dir build
 
 ./build/cpeed_itch --synthetic 20000000 --repeat 3  # ITCH handler on a synthetic day
 ./build/cpeed_itch 01302019.NASDAQ_ITCH50.gz --top AAPL,MSFT --until 12:00:00
-./build/cpeed_venue --synthetic 500000 --loss-a 0.02 --loss-b 0.02 &   # NASDAQ-style venue
+./build/cpeed_exchange                              # matching engine benchmarks
+./build/cpeed_exchange --check 500000               # against the reference engine
+./build/cpeed_vwap 01302019.NASDAQ_ITCH50.gz vwap.csv          # hourly VWAP per symbol
+./build/cpeed_venue --exchange 200000 &             # an exchange: matching engine behind OUCH
+./build/cpeed_venue --synthetic 500000 --loss-a 0.02 --loss-b 0.02 &   # or: replay a day
 ./build/cpeed_t2t --mode spin --shm /cpeed_md &     # trading client: ITCH in, OUCH out
 ./build/cpeed_md_reader /cpeed_md                   # another process reading the books
 ./build/cpeed_sim                                   # everything simulated
@@ -94,8 +118,10 @@ K=$(scripts/fetch_binance_klines.sh BTCUSDT 2023-01 2026-11 15m)   # downloads, 
 | Program | Purpose |
 |---|---|
 | `cpeed_itch` | ITCH 5.0 feed handler benchmark: a NASDAQ day file (raw, `.gz` or stdin) or a synthetic day → full-market books; throughput, latency per message type, counters, integrity checks, a digest of the final state, books at `--until HH:MM:SS`. `--table direct\|hash`, `--orders N`, `--prefetch K`, `--pages`, `--core`, `--lock`. |
+| `cpeed_exchange` | Matching engine benchmarks (add and cancel, one fill, cancel, replace, a 16-order sweep), a mixed multi-instrument session with and without ITCH publishing against the textbook `std::map` design, `--check N` (battle test against the reference engine), `--session FILE` (the session's ITCH). |
+| `cpeed_vwap` | Hourly and running VWAP per symbol from an ITCH day (raw, `.gz` or stdin) to CSV; broken trades removed; `--no-cross`. |
 | `itch_refs` | How order references behave on a real day (runs, ages) and what a direct-mapped order table would do with them. |
-| `cpeed_venue` | NASDAQ-style venue: publishes an ITCH day as MoldUDP64 on A/B multicast lines (`--loss-a/b` to drop packets), serves retransmissions, accepts OUCH over SoupBinTCP and fills IOC orders; measures wire-to-wire tick-to-trade. |
+| `cpeed_venue` | NASDAQ-style venue: publishes ITCH as MoldUDP64 on A/B multicast lines (`--loss-a/b` to drop packets), serves retransmissions, accepts OUCH over SoupBinTCP; measures wire-to-wire tick-to-trade. `--exchange N` runs the matching engine (its own order flow, client orders matched with it); `--itch`/`--synthetic` replays a day. |
 | `cpeed_t2t` | Trading client: A/B arbitration, books, a taker rule, OUCH orders; `--mode` spin, epoll or uring; wake-up, tick-to-trade, in-process and round-trip latencies; `--shm` publishes book updates; `--log` uses the async logger. |
 | `cpeed_md_reader` | Second process reading the shared-memory book updates; cross-process latency. |
 | `cpeed_sim` | Whole stack against a simulated matching engine: binary feed on lossy A/B lines, order-entry protocol, drop copy, journal. `--threaded --core N` runs the engine on its own pinned thread with SPSC queues. |

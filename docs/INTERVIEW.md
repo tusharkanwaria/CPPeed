@@ -25,6 +25,12 @@ Notes for presenting CPPeed on a CV and in interviews for low-latency / quant de
   (old code kept as a reference for differential tests and fuzzing; whole-system order
   hashes compared across versions): Binance JSON 3.6× (SWAR decimals, schema-exact
   parsing, multiply instead of divide), order book worst case 3×, engine 1.3×.
+- Built the exchange side: a price-time matching engine (limit, market, IOC, cancel,
+  replace; 32-byte order nodes with the slot encoded in the order id, intrusive FIFO
+  levels, a two-level bitmap for the next price): 24 ns per fill, 8.4 M commands/s on a
+  mixed 16-book session, 3.7× a `std::map`/`std::deque` book; 0 differences from a
+  reference engine over 2 M commands. It runs the venue: OUCH orders in, its own ITCH out
+  on A/B multicast.
 - Also: a deterministic trading engine (~50 ns market data to decision), a Binance
   adapter and order gateway from the socket up, and a paper exchange with queue position,
   whose backtests reproduce live sessions bit for bit.
@@ -74,6 +80,28 @@ huge pages for the table (−8%), and prefetching the slot of the message K ahea
 processing the current one, which hides most of the miss: 106.9 → 70.2 ns per message on
 the full day.
 (`itch/book.hpp`, `apps/cpeed_itch.cpp`)
+
+**How does your matching engine find an order to cancel without a hash map?**
+It assigns the ids. An id is `generation << slot_bits | slot`: the slot is where the order's
+32-byte node lives in a pool allocated up front, so a cancel is one array index and one
+compare of the stored id. When an order leaves, its slot's generation goes up, so an old
+id (a cancel racing a fill) no longer matches the node now in that slot and is rejected;
+a test with the generation bump removed finds 43,281 differences from the reference. Ids
+stay below 2^47 so they fit an ITCH order reference. (`exchange/matching_engine.hpp`)
+
+**How do you know the matching engine is right?**
+A reference engine written to be obviously correct (`std::map` of `std::deque` per side,
+`tests/reference/naive_exchange.hpp`) runs the same commands, and every fill, rest,
+cancel, reject and queue is compared; random tests, a fuzzer and a 2-million-command
+battle test. Bugs planted by hand (off-by-one limit, LIFO instead of FIFO, missing
+generation bump, a wrong level total, a wrong remaining size) are each caught. And the
+engine's ITCH output is read back by the feed handler, which must rebuild the same books.
+
+**Where is its tail latency from?**
+Cache misses, not code paths: on a mixed session every kind of command has a p99 around
+400–600 ns on the VM. An insert touches the node of the order ahead of it in the queue, a
+cancel both neighbours, all in a 6 MB pool; a level layout with contiguous orders would
+move memory on every cancel instead. Not tried yet, and I would measure before claiming.
 
 **How far ahead do you prefetch, and why?**
 Far enough that the line arrives before it is needed: memory latency ~80–100 ns over ~50 ns

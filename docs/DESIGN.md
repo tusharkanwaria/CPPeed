@@ -275,3 +275,16 @@ the raw arguments (trivially copyable; `log::Str` copies short strings) into a 1
 record in an SPSC ring; a background thread formats with `printf`. A full ring drops and
 counts rather than blocking. The macro checks at compile time that the number of
 conversions matches the number of arguments.
+
+## 13. The exchange side (`exchange/`)
+
+`exchange::MatchingEngine<Sink>`: price-time priority on many instruments, each with a
+fixed price grid. Orders live in a pool of 32-byte nodes; the order id carries the node's
+slot and a generation (`generation << slot_bits | slot`), so a lookup is an index and a
+compare and a stale id is rejected. A day limit order takes its slot before it matches, so
+its fills and its resting part share one id. Each level is an intrusive FIFO through the
+nodes; a two-level bitmap per side gives the next best level. Events go to the sink (a
+template parameter): `exchange::ItchOut` writes ITCH 5.0, `cpeed_venue --exchange` also
+turns the client's fills into OUCH executions. Design, tests and numbers:
+[EXCHANGE.md](EXCHANGE.md).
+

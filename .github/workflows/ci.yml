@@ -34,20 +34,35 @@ jobs:
       - run: |
           cmake -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
                 -DCPEED_FUZZ=ON -DCPEED_SANITIZE=address,undefined
-          cmake --build build -j --target fuzz_itch fuzz_moldudp64 fuzz_soup_ouch fuzz_binance_json fuzz_engine cpeed_itch
+          cmake --build build -j --target fuzz_itch fuzz_moldudp64 fuzz_soup_ouch fuzz_binance_json fuzz_engine fuzz_exchange cpeed_itch
       - name: Seed corpus
         run: |
-          mkdir -p corpus/itch corpus/moldudp64 corpus/soup_ouch corpus/binance_json corpus/engine
+          mkdir -p corpus/itch corpus/moldudp64 corpus/soup_ouch corpus/binance_json corpus/engine corpus/exchange
           ./build/cpeed_itch --synthetic 3000 --symbols 5 --write day.itch
           head -c 4000 day.itch > corpus/itch/synthetic
           printf '{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":1,"u":2,"b":[["97000.01","0.5"]],"a":[["97000.02","1.25"]]}' > corpus/binance_json/depth
           printf '{"e":"depthUpdate","E":1700000000000,"s":"BTCUSDT","U":157,"u":160,"b":[["97000.01000000","0.50000000"]],"a":[["97000.02000000","1.25000000"]]}' > corpus/binance_json/depth8
           printf '{"e":"trade","E":1700000000000,"s":"BTCUSDT","t":12345,"p":"97000.01000000","q":"0.01234000","T":1700000000000,"m":true,"M":true}' > corpus/binance_json/trade
+          head -c 2048 /dev/urandom > corpus/exchange/random
       - name: Fuzz (60 s per target)
         run: |
-          for t in itch moldudp64 soup_ouch binance_json engine; do
+          for t in itch moldudp64 soup_ouch binance_json engine exchange; do
             ./build/fuzz_$t corpus/$t -max_total_time=60 -max_len=4096 -timeout=10 -print_final_stats=1 2>&1 | tail -12
           done
+
+  exchange:
+    # The matching engine on a standard runner: battle test against the reference engine
+    # (2 million commands), then the benchmark (results uploaded as exchange.json).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j --target cpeed_exchange
+      - run: ./build/cpeed_exchange --check 2000000
+      - run: ./build/cpeed_exchange --core 1 --json exchange.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exchange
+          path: exchange.json
 
   tidy:
     runs-on: ubuntu-24.04
@@ -57,4 +72,5 @@ jobs:
       - run: cmake -B build -DCMAKE_CXX_COMPILER=clang++-18 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
       - run: |
           clang-tidy-18 -p build --quiet apps/cpeed_itch.cpp apps/cpeed_venue.cpp apps/cpeed_t2t.cpp \
-            apps/cpeed_md_reader.cpp tests/test_itch.cpp tests/test_lowlatency.cpp
+            apps/cpeed_md_reader.cpp apps/cpeed_exchange.cpp apps/cpeed_vwap.cpp tests/test_itch.cpp tests/test_lowlatency.cpp \
+            tests/test_exchange.cpp

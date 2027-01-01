@@ -3,11 +3,13 @@
 #include <cstdio>
 #include <map>
 #include <random>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "cpeed/itch/book.hpp"
 #include "cpeed/itch/parser.hpp"
 #include "cpeed/itch/synthetic.hpp"
+#include "cpeed/itch/vwap.hpp"
 
 using namespace cpeed;
 using namespace cpeed::itch;
@@ -401,8 +403,98 @@ void test_direct_table_laps() {
     CHECK(same);
 }
 
+// Hourly VWAP: which executions count (E; C only when printable; P; Q unless left out),
+// E priced from the book, broken trades taken back out of their hour, exact rounding.
+void test_hourly_vwap() {
+    for (const bool crosses : {true, false}) {
+        MarketBooks<HourlyVwap> b(64, sys::PageMode::Small, HourlyVwap(crosses));
+        constexpr std::uint64_t kHour = 3'600'000'000'000ull;
+        auto dir = [&](std::uint16_t loc, const char* sym) {
+            StockDirectory d{};
+            d.locate = loc;
+            d.stock = make_symbol(sym);
+            b.on(d);
+        };
+        dir(1, "AAPL");
+        dir(2, "MSFT");
+        AddOrder a{};
+        a.locate = 1;
+        a.ref = 1;
+        a.side = 'B';
+        a.price = 1'000'000;  // $100.00
+        a.shares = 300;
+        a.timestamp = 9 * kHour + kHour / 2;
+        b.on(a);
+        OrderExecuted e{};
+        e.locate = 1;
+        e.ref = 1;
+        e.shares = 100;
+        e.match = 10;
+        e.timestamp = a.timestamp + 1;
+        b.on(e);  // 100 at $100.00 (the order's price)
+        OrderExecutedWithPrice c{};
+        c.locate = 1;
+        c.ref = 1;
+        c.shares = 50;
+        c.match = 11;
+        c.price = 1'010'000;
+        c.printable = 'N';
+        c.timestamp = e.timestamp + 1;
+        b.on(c);  // not printable: not in the VWAP
+        c.match = 12;
+        c.price = 1'020'000;
+        c.printable = 'Y';
+        b.on(c);  // 50 at $102.00
+        Trade p{};
+        p.locate = 1;
+        p.shares = 200;
+        p.price = 990'000;
+        p.match = 13;
+        p.timestamp = 10 * kHour + 5;
+        b.on(p);  // broken below
+        CrossTrade q{};
+        q.locate = 1;
+        q.shares = 1000;
+        q.price = 1'005'000;
+        q.match = 14;
+        q.cross_type = 'C';
+        q.timestamp = 10 * kHour + 7;
+        b.on(q);
+        p.locate = 2;
+        p.shares = 10;
+        p.price = 200'000;
+        p.match = 15;
+        p.timestamp = 11 * kHour;
+        b.on(p);
+        BrokenTrade br{};
+        for (std::uint64_t m : {13u, 11u, 999u}) {  // a counted print, one not counted, one unknown
+            br.match = m;
+            b.on(br);
+        }
+        std::FILE* f = std::tmpfile();
+        b.listener().write_csv(f, b);
+        std::fseek(f, 0, SEEK_SET);
+        std::string csv;
+        for (int ch; (ch = std::fgetc(f)) != EOF;) csv += static_cast<char>(ch);
+        std::fclose(f);
+        const std::string want = crosses ? "symbol,hour,prints,volume,vwap,day_volume,day_vwap\n"
+                                           "AAPL,09:00,2,150,100.6667,150,100.6667\n"
+                                           "AAPL,10:00,1,1000,100.5000,1150,100.5217\n"
+                                           "MSFT,11:00,1,10,20.0000,10,20.0000\n"
+                                         : "symbol,hour,prints,volume,vwap,day_volume,day_vwap\n"
+                                           "AAPL,09:00,2,150,100.6667,150,100.6667\n"
+                                           "MSFT,11:00,1,10,20.0000,10,20.0000\n";
+        CHECK(csv == want);
+        if (csv != want) std::printf("%s", csv.c_str());
+        const auto& st = b.listener().stats();
+        CHECK(st.broken == 1 && st.broken_unknown == 2 && st.prints == (crosses ? 4u : 3u));
+        CHECK(st.crosses_skipped == (crosses ? 0u : 1u));
+    }
+}
+
 int main() {
     test_roundtrip();
+    test_hourly_vwap();
     test_book_edge_cases();
     test_books_against_model();
     check_reference_limits<OrderTable>();

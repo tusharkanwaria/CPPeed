@@ -512,6 +512,19 @@ struct NoListener {
     void on_trade(std::uint16_t, const Book&, std::uint32_t, std::uint64_t, char, std::uint64_t) {}
 };
 
+// A print: an execution that counts towards volume (E; C marked printable; P; Q), with
+// its match number. A listener that declares on_print(const Print&) gets every one, and
+// on_broken(match, timestamp) for broken trades (B); listeners without them pay nothing.
+struct Print {
+    std::uint64_t match;
+    std::uint64_t timestamp;  // ns since midnight
+    std::uint64_t shares;
+    std::uint32_t price;
+    std::uint16_t locate;
+    char type;   // E, C, P or Q
+    char cross;  // Q: O opening, C closing, H halt/IPO, I intraday; otherwise ' '
+};
+
 // The ITCH handler that maintains the books. `Listener` sees top-of-book changes and
 // executions (a strategy, a shared-memory publisher); the default compiles away.
 // 1: the message carries an order reference at offset 11; 2: also a new one at 19 (U).
@@ -553,8 +566,14 @@ public:
         if (top) top_changed(m.locate, b, m.timestamp);
     }
 
-    void on(const OrderExecuted& m) { reduce(m.ref, m.shares, 0, true, true, m.timestamp); }
-    void on(const OrderExecutedWithPrice& m) { reduce(m.ref, m.shares, m.price, true, m.printable == 'Y', m.timestamp); }
+    void on(const OrderExecuted& m) {
+        note_print(m.match, 'E', ' ');
+        reduce(m.ref, m.shares, 0, true, true, m.timestamp);
+    }
+    void on(const OrderExecutedWithPrice& m) {
+        note_print(m.match, 'C', ' ');
+        reduce(m.ref, m.shares, m.price, true, m.printable == 'Y', m.timestamp);
+    }
     void on(const OrderCancel& m) { reduce(m.ref, m.shares, 0, false, false, m.timestamp); }
     void on(const OrderDelete& m) { reduce(m.ref, ~0u, 0, false, false, m.timestamp); }
 
@@ -578,9 +597,18 @@ public:
     }
 
     // Executions against non-displayed orders and crosses: volume only.
-    void on(const Trade& m) { print(m.locate, m.price, m.shares, m.side, m.timestamp); }
+    void on(const Trade& m) {
+        note_print(m.match, 'P', ' ');
+        print(m.locate, m.price, m.shares, m.side, m.timestamp);
+    }
     void on(const CrossTrade& m) {
+        note_print(m.match, 'Q', m.cross_type);
         if (m.shares) print(m.locate, m.price, m.shares, ' ', m.timestamp);
+    }
+    // A broken trade: the book is unchanged (the shares are gone either way); only a
+    // listener that tracks prints (VWAP, volume) has something to undo.
+    void on(const BrokenTrade& m) {
+        if constexpr (requires { listener_.on_broken(m.match, m.timestamp); }) listener_.on_broken(m.match, m.timestamp);
     }
 
     [[gnu::always_inline]] void prefetch(std::uint64_t ref) const { orders_.prefetch(ref); }
@@ -656,6 +684,7 @@ private:
                 b.notional += static_cast<std::uint64_t>(px) * shares;
                 ++b.trades;
                 b.last_price = px;
+                if constexpr (kPrints) listener_.on_print(Print{print_.match, ts, shares, px, loc, print_.type, ' '});
             }
             listener_.on_trade(loc, b, px, shares, sell ? 'S' : 'B', ts);
         }
@@ -668,6 +697,7 @@ private:
         b.notional += static_cast<std::uint64_t>(price) * shares;
         ++b.trades;
         b.last_price = price;
+        if constexpr (kPrints) listener_.on_print(Print{print_.match, ts, shares, price, loc, print_.type, print_.cross});
         listener_.on_trade(loc, b, price, shares, side, ts);
     }
 
@@ -680,10 +710,26 @@ private:
         listener_.on_top(loc, b, ts);
     }
 
+    // The print hook. The match number and type reach the print through these fields, not
+    // through more arguments to reduce(), which is then unchanged for listeners that do not
+    // take prints: nothing here is written or read for them. (Inlining on this path is
+    // fragile: a program that also instantiated MarketBooks<HourlyVwap> cost the default
+    // handler 10 instructions per message, because GCC then stopped inlining the order
+    // table insert and the ladder remove into it. So VWAP is its own program, cpeed_vwap.)
+    static constexpr bool kPrints = requires(Listener& l, const Print& p) { l.on_print(p); };
+    struct PrintNote {
+        std::uint64_t match = 0;
+        char type = ' ', cross = ' ';
+    };
+    void note_print(std::uint64_t match, char type, char cross) {
+        if constexpr (kPrints) print_ = PrintNote{match, type, cross};
+    }
+
     Table orders_;
     std::vector<Book> books_;
     BookStats stats_{};
     Listener listener_;
+    PrintNote print_{};
 };
 
 }  // namespace cpeed::itch

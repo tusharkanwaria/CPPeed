@@ -347,7 +347,12 @@ itself is in cache, the best level of each side. One finding worth knowing: the 
 version made things slower (62 → 93 ns). GCC saw a function whose only effect was a
 prefetch, classed it as pure, and deleted every call to it: there were no prefetch
 instructions left in the binary. The prefetch helpers are now `[[gnu::always_inline]]`,
-and `objdump | grep prefetch` is part of checking the build.
+and `objdump | grep prefetch` is part of checking the build. A second trap of the same
+kind, found while adding the VWAP listener: instantiating `MarketBooks` with a second
+listener in the same program changed what GCC inlined into the first (+10 instructions
+per message, no change in the source of the path that ran); instruction counts with
+callgrind before and after are now part of changing the book
+([EXCHANGE.md, section 6](EXCHANGE.md#6-hourly-vwap-from-itch)).
 
 On the real NASDAQ day (30 Jan 2019, 368 M messages, GitHub runner with an AMD EPYC 7763)
 the gain was smaller: 70.2 → 68.6 ns/msg (14.3 → 14.6 M msgs/s), about the size of the

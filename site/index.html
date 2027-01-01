@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CPPeed: a low-latency trading system in C++20</title>
+<meta name="description" content="A NASDAQ ITCH 5.0 feed handler at 18 million messages per second on one core, a tick-to-trade loop over MoldUDP64 and OUCH 4.2, and a price-time matching engine, each measured and checked against a reference implementation.">
+<link rel="canonical" href="https://tusharkanwaria.github.io/CPPeed/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="CPPeed: a low-latency trading system in C++20">
+<meta property="og:description" content="ITCH 5.0 feed handler, tick-to-trade loop and matching engine in C++20, each measured and checked against a reference implementation.">
+<meta property="og:url" content="https://tusharkanwaria.github.io/CPPeed/">
+<meta property="og:image" content="https://tusharkanwaria.github.io/CPPeed/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14171b" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/archivo-latin-wdth.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script>
+  // Theme before first paint: the saved choice, else the system's.
+  (function () {
+    var t = null;
+    try { t = localStorage.getItem("cppeed-theme"); } catch (e) {}
+    if (t !== "light" && t !== "dark") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", t);
+  })();
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="page">
+
+<header class="masthead">
+  <div>
+    <h1 class="part">CPPeed</h1>
+    <p class="part-line">Low-latency trading system in C++20: market data in, order out, and the exchange on the other side</p>
+  </div>
+  <div class="masthead-side">
+    <p class="revision">Project datasheet, revised January 2027</p>
+    <nav class="nav" aria-label="Sections">
+      <a href="#timing">Timing</a>
+      <a href="#components">Components</a>
+      <a href="#verification">Verification</a>
+      <a href="#notes">Notes</a>
+      <a href="#start">Build</a>
+      <a href="https://github.com/tusharkanwaria/CPPeed">GitHub</a>
+    </nav>
+    <button class="theme" id="theme" type="button" aria-pressed="false">Dark mode</button>
+  </div>
+</header>
+<div class="under-rule"></div>
+
+<main id="main">
+<div class="first">
+  <div>
+    <h2>Features</h2>
+    <ul class="features">
+      <li><strong>NASDAQ TotalView-ITCH 5.0 feed handler.</strong> Rebuilds the order book of every symbol from a full trading day, 368 million messages for 8,713 symbols, at 18.1 million messages per second on one core; 49 ns per message at the median. <span class="ref">See 2.</span></li>
+      <li><strong>Tick-to-trade loop.</strong> MoldUDP64 multicast on two lines with arbitration and retransmission, full-market books, a taker rule with order-rate limits, and OUCH 4.2 orders over SoupBinTCP: 1.9 µs from the kernel's receive timestamp to the order's <code>send()</code>.</li>
+      <li><strong>Matching engine.</strong> Price-time priority on many instruments: limit, market and IOC orders, partial fills, cancel and replace. A fill in 24 ns, 8.4 million commands per second in a mixed session, 3.7 times the textbook <code>std::map</code> design.</li>
+      <li><strong>A venue to trade against.</strong> The engine behind OUCH order entry, publishing its own ITCH on A/B multicast lines; the trading client's orders rest, trade and appear on the feed.</li>
+      <li><strong>Hourly VWAP from ITCH.</strong> Per symbol and hour, prints as NASDAQ defines them, broken trades taken back out, exact integer sums.</li>
+      <li><strong>Checked against reference implementations.</strong> Differential tests and fuzzers for every parser and both engines; ASan, UBSan and TSan; GCC and Clang in CI. <span class="ref">See 4.</span></li>
+    </ul>
+  </div>
+
+  <figure>
+    <div class="live">
+      <canvas id="book" role="img" aria-label="A price ladder: bid sizes on the left, ask sizes on the right, prices in the middle, changing as simulated orders arrive, cancel and trade; beside it, the ITCH messages each change would publish."></canvas>
+      <div class="live-bar">
+        <span id="book-stats">Simulated in your browser</span>
+        <button type="button" id="book-toggle" aria-controls="book">Pause</button>
+      </div>
+    </div>
+    <figcaption><b>Figure 1.</b> An order book matched in your browser by the rule CPPeed's engine implements, price then time. Orders arrive at random, rest, cancel and trade. Beside the ladder, on screens wide enough, are the ITCH 5.0 messages the engine would publish for each change: A add, E executed, X part cancelled, D deleted. Simulated order flow, not market data.</figcaption>
+  </figure>
+</div>
+
+<div class="sheet">
+
+<section id="description" aria-labelledby="h-description">
+  <h2 id="h-description"><span class="n">1</span>Description</h2>
+  <p class="lede">CPPeed is a trading system written from the socket up: it reads an exchange's market data, rebuilds the books, decides, and sends an order, and it includes an exchange to send that order to.</p>
+  <div class="two">
+    <p>The hot paths allocate nothing, take no locks and make no virtual calls. Messages are decoded in place from the receive buffer; a handler declares the message types it reads, and the rest compile to nothing. Strategies are template parameters.</p>
+    <p>Each hot-path component has a benchmark that names the machine it ran on. Where one was rewritten for speed, the slower version stays as the reference it is tested against. The feed handler's optimisations were measured before and after on a real NASDAQ trading day, and the write-ups say which ones did not help.</p>
+  </div>
+
+  <figure class="diagram">
+    <svg viewBox="0 0 1000 300" role="img" aria-labelledby="fig2-title">
+      <title id="fig2-title">Functional block diagram: the trading client receives ITCH over two multicast lines, arbitrates, decodes, updates the books, decides and sends an OUCH order; the exchange matches it and publishes ITCH, which goes back to the client.</title>
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z"/></marker>
+      </defs>
+      <text class="lane" x="10" y="26">Trading client, cpeed_t2t</text>
+      <rect class="box" x="10" y="38" width="142" height="62"/><text x="22" y="63">Lines A and B</text><text class="sub" x="22" y="84">MoldUDP64 multicast</text>
+      <rect class="box" x="176" y="38" width="142" height="62"/><text x="188" y="63">Arbitration</text><text class="sub" x="188" y="84">first copy wins</text>
+      <rect class="box" x="342" y="38" width="142" height="62"/><text x="354" y="63">ITCH 5.0 decode</text><text class="sub" x="354" y="84">in place, 23 types</text>
+      <rect class="box" x="508" y="38" width="142" height="62"/><text x="520" y="63">L3 books</text><text class="sub" x="520" y="84">every symbol</text>
+      <rect class="box" x="674" y="38" width="142" height="62"/><text x="686" y="63">Decision</text><text class="sub" x="686" y="84">taker rule, rate limits</text>
+      <rect class="box" x="840" y="38" width="150" height="62"/><text x="852" y="63">OUCH 4.2 out</text><text class="sub" x="852" y="84">SoupBinTCP</text>
+      <path class="wire" d="M152 69 H174" marker-end="url(#arrow)"/>
+      <path class="wire" d="M318 69 H340" marker-end="url(#arrow)"/>
+      <path class="wire" d="M484 69 H506" marker-end="url(#arrow)"/>
+      <path class="wire" d="M650 69 H672" marker-end="url(#arrow)"/>
+      <path class="wire" d="M816 69 H838" marker-end="url(#arrow)"/>
+
+      <rect class="tap" x="508" y="128" width="142" height="44"/><text class="sub" x="520" y="146">shared memory: seqlock,</text><text class="sub" x="520" y="162">broadcast ring</text>
+      <path class="wire soft" d="M579 100 V126" marker-end="url(#arrow)"/>
+
+      <rect class="box" x="840" y="200" width="150" height="62"/><text x="852" y="225">OUCH 4.2 in</text><text class="sub" x="852" y="246">orders, cancels</text>
+      <rect class="box core" x="508" y="200" width="290" height="62"/><text x="522" y="225">Matching engine</text><text class="sub" x="522" y="246">price-time priority, many books</text>
+      <rect class="box" x="300" y="200" width="166" height="62"/><text x="312" y="225">ITCH 5.0 out</text><text class="sub" x="312" y="246">A, E, X, D, U</text>
+      <rect class="box" x="10" y="200" width="248" height="62"/><text x="22" y="225">Lines A and B, retransmission</text><text class="sub" x="22" y="246">MoldUDP64 publisher</text>
+      <path class="wire" d="M838 231 H800" marker-end="url(#arrow)"/>
+      <path class="wire" d="M506 231 H468" marker-end="url(#arrow)"/>
+      <path class="wire" d="M298 231 H260" marker-end="url(#arrow)"/>
+      <path class="wire" d="M915 100 V198" marker-end="url(#arrow)"/>
+      <path class="wire" d="M81 198 V102" marker-end="url(#arrow)"/>
+      <text class="lane" x="10" y="288">Exchange, cpeed_venue --exchange</text>
+    </svg>
+    <figcaption><b>Figure 2.</b> Functional block diagram. The client and the exchange run as separate processes, over loopback multicast and TCP on one machine or across a network.</figcaption>
+  </figure>
+</section>
+
+<section id="timing" aria-labelledby="h-timing">
+  <h2 id="h-timing"><span class="n">2</span>Timing characteristics</h2>
+  <p>Each figure is from one TSC read per message or operation, converted with a clock calibrated against <code>CLOCK_MONOTONIC_RAW</code>. The machine is named with each group; none of them had isolated cores. How each was measured: <a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/LATENCY.md">docs/LATENCY.md</a> and <a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/EXCHANGE.md">docs/EXCHANGE.md</a>.</p>
+  <div class="table-wrap">
+  <table>
+    <thead><tr><th scope="col">Parameter</th><th scope="col" class="num">p50</th><th scope="col" class="num">p99</th><th scope="col" class="num">Mean or rate</th></tr></thead>
+    <tbody>
+      <tr><th colspan="4" scope="rowgroup">Feed handler: NASDAQ day of 30 January 2019, GitHub runner, AMD EPYC 7763</th></tr>
+      <tr><td>ITCH 5.0 message, parse and full-market book update<span class="cond">368,366,634 messages, 8,713 symbols, one core</span></td><td class="num">49 ns</td><td class="num">249 ns</td><td class="num">55 ns, 18.1 M/s</td></tr>
+      <tr><td>Book integrity over the day<span class="cond">unknown order references, book and order-table mismatches</span></td><td class="num" colspan="3">0 and 0</td></tr>
+    </tbody>
+    <tbody>
+      <tr><th colspan="4" scope="rowgroup">Tick-to-trade: loopback, 2-vCPU cloud VM</th></tr>
+      <tr><td>Kernel receive timestamp to the order's <code>send()</code><span class="cond">spin receive loop</span></td><td class="num">1.9 µs</td><td class="num">17 µs</td><td class="num"></td></tr>
+      <tr><td>Packet in user space to <code>send()</code><span class="cond">arbitration, ITCH, books, decision, OUCH encoding</span></td><td class="num">~450 ns</td><td class="num">~1.1 µs</td><td class="num"></td></tr>
+      <tr><td>Wire to wire at the venue<span class="cond">ITCH packet out to OUCH order in, both through the loopback stack</span></td><td class="num">6.2 µs</td><td class="num">43 µs</td><td class="num"></td></tr>
+    </tbody>
+    <tbody>
+      <tr><th colspan="4" scope="rowgroup">Matching engine: 2-vCPU cloud VM, Intel Xeon 2.3 GHz</th></tr>
+      <tr><td>Limit order that fills one resting order</td><td class="num">24 ns</td><td class="num">25 ns</td><td class="num"></td></tr>
+      <tr><td>Passive add and cancel, the pair<span class="cond">16,384 orders resting</span></td><td class="num">30 ns</td><td class="num">43 ns</td><td class="num"></td></tr>
+      <tr><td>Cancel<span class="cond">random order, 65,536 resting</span></td><td class="num">31 ns</td><td class="num">139 ns</td><td class="num"></td></tr>
+      <tr><td>Replace to a new price<span class="cond">65,536 resting</span></td><td class="num">73 ns</td><td class="num">153 ns</td><td class="num"></td></tr>
+      <tr><td>Market order sweeping 16 orders on 4 levels</td><td class="num">101 ns</td><td class="num">118 ns</td><td class="num"></td></tr>
+      <tr><td>Mixed session, 16 books<span class="cond">4 M commands: limit, market, cancel, replace</span></td><td class="num">66 ns</td><td class="num">501 ns</td><td class="num">8.4 M/s</td></tr>
+      <tr><td>The same, publishing ITCH 5.0</td><td class="num">118 ns</td><td class="num">557 ns</td><td class="num">6.4 M/s</td></tr>
+      <tr><td>The same commands, textbook design<span class="cond"><code>std::map</code> of <code>std::deque</code> per side, hash map of orders</span></td><td class="num">250 ns</td><td class="num">1,391 ns</td><td class="num">2.3 M/s</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section id="components" aria-labelledby="h-components">
+  <h2 id="h-components"><span class="n">3</span>Components</h2>
+  <ul class="parts">
+    <li>
+      <div><h3>ITCH 5.0 feed handler</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/itch">include/cpeed/itch</a></div>
+      <p>All 23 message types decoded in place. Full-market books: orders in a table indexed directly by reference number, books by stock locate, price ladders searched with SIMD, and the next messages' order slots prefetched while the current one is handled.</p>
+      <div class="tags"><span>zero copy</span><span>compile-time dispatch</span><span>huge pages</span><span>software prefetch</span></div>
+    </li>
+    <li>
+      <div><h3>Matching engine</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/exchange">include/cpeed/exchange</a></div>
+      <p>Orders in a pool of 32-byte nodes whose slot is encoded in the order id; each price level a queue linked through the nodes; a two-level bitmap finds the next best price. Publishes its events as ITCH 5.0.</p>
+      <div class="tags"><span>price-time priority</span><span>no allocation</span><span>intrusive queues</span><span>ITCH out</span></div>
+    </li>
+    <li>
+      <div><h3>Market data transport</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/mold">include/cpeed/mold</a></div>
+      <p>MoldUDP64 framing and arbitration of any number of lines: the first copy wins, early packets are held, and gaps the other line does not fill are re-requested from the retransmission server.</p>
+      <div class="tags"><span>A/B arbitration</span><span>gap recovery</span><span>multicast</span></div>
+    </li>
+    <li>
+      <div><h3>Order entry</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/ouch">include/cpeed/ouch</a></div>
+      <p>OUCH 4.2 orders, cancels and their replies over SoupBinTCP 3.0: login, sequenced and unsequenced data, heartbeats, framing across partial reads.</p>
+      <div class="tags"><span>OUCH 4.2</span><span>SoupBinTCP</span><span>TCP_NODELAY</span></div>
+    </li>
+    <li>
+      <div><h3>Networking</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/net">include/cpeed/net</a></div>
+      <p>Three receive loops to compare: spinning on <code>recvmmsg</code>, epoll, and io_uring on raw system calls. Kernel and hardware receive timestamps; a TLS and WebSocket client for crypto venues.</p>
+      <div class="tags"><span>io_uring</span><span>SO_TIMESTAMPING</span><span>busy polling</span></div>
+    </li>
+    <li>
+      <div><h3>Inter-process and logging</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/ipc">include/cpeed/ipc, log</a></div>
+      <p>A seqlock and a broadcast ring in shared memory, whose slow readers detect overruns instead of stalling the writer. A binary logger that copies arguments into a ring in about 25 ns and formats on another thread.</p>
+      <div class="tags"><span>lock-free</span><span>shared memory</span><span>SPSC ring</span></div>
+    </li>
+    <li>
+      <div><h3>Trading engine</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/blob/main/include/cpeed/engine.hpp">include/cpeed/engine.hpp</a></div>
+      <p>Market data event to L3 book, strategy, pre-trade risk and order manager in one call chain, about 50 ns per event, with profit and loss kept incrementally.</p>
+      <div class="tags"><span>deterministic</span><span>templates, not virtuals</span><span>risk checks</span></div>
+    </li>
+    <li>
+      <div><h3>Measurement</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/tree/main/include/cpeed/sys">include/cpeed/sys</a></div>
+      <p>A TSC clock with fenced reads and calibration, log-linear histograms to p99.99 with coordinated-omission correction, hardware counters through <code>perf_event_open</code>, and a report of the machine with every result.</p>
+      <div class="tags"><span>rdtscp</span><span>histograms</span><span>perf counters</span></div>
+    </li>
+    <li>
+      <div><h3>Backtesting and paper trading</h3><a class="path" href="https://github.com/tusharkanwaria/CPPeed/blob/main/include/cpeed/paper_exchange.hpp">include/cpeed/paper_exchange.hpp</a></div>
+      <p>A paper exchange with fees, latency and queue position; backtests on recorded sessions that reproduce live runs bit for bit, with walk-forward and hold-out evaluation.</p>
+      <div class="tags"><span>queue position</span><span>replay</span><span>walk-forward</span></div>
+    </li>
+  </ul>
+</section>
+
+<section id="verification" aria-labelledby="h-verification">
+  <h2 id="h-verification"><span class="n">4</span>Verification</h2>
+  <p>Fast code is checked against slow code. Where a component was rewritten for speed, the old version stays in the repository as the reference it is tested against.</p>
+  <ul class="checks">
+    <li><b>Matching engine against a reference engine</b>2,065,536 commands on 16 books holding 65,536 orders: every fill, rest, cancel, reject and queue compared, 0 differences. Five bugs planted by hand were each caught.</li>
+    <li><b>Its market data read back</b>The engine's ITCH output, 4.2 million messages, rebuilt by the feed handler: the same books, the same 180,384 live orders, 0 inconsistencies.</li>
+    <li><b>A full trading day</b>368 million NASDAQ messages with 0 unknown order references and 0 book mismatches, also under ASan and UBSan, with the same final-state digest from both order tables.</li>
+    <li><b>Fuzzing and sanitizers</b>libFuzzer targets for ITCH, MoldUDP64, SoupBinTCP and OUCH, Binance JSON, the trading engine and the matching engine, each with invariants or a reference to compare against; GCC and Clang, ASan, UBSan, TSan and clang-tidy in CI on every push.</li>
+    <li><b>Bugs found this way</b>An order reference of 2<sup>64</sup> − 1 that wrapped to the empty-slot marker, and a price subtraction that overflowed before its range check. Both fixed, both now tested.</li>
+    <li><b>End to end</b>Venue and client over loopback with packet loss on both lines, in all three receive modes: every message arrives once and in order, every order is answered.</li>
+  </ul>
+</section>
+
+<section id="notes" aria-labelledby="h-notes">
+  <h2 id="h-notes"><span class="n">5</span>Application notes</h2>
+  <ul class="notes">
+    <li><span class="id">AN-1</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/LATENCY.md#8-the-real-nasdaq-day-order-references-a-direct-mapped-table-and-what-did-not-work">An order table indexed by reference number</a><p>How order references behave on a real day, and the direct-mapped table that took it from 69 to 55 ns per message; what else was tried and dropped.</p></div></li>
+    <li><span class="id">AN-2</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/LATENCY.md#software-prefetch-of-the-next-messages-order-slots">Prefetching eight messages ahead</a><p>The order slot a message will need is known before the message is handled: −34% on the full day. And how the compiler once deleted every prefetch.</p></div></li>
+    <li><span class="id">AN-3</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/LATENCY.md#4-the-network-path">Tick-to-trade from the kernel's receive timestamp</a><p>Spin, epoll and io_uring receive paths compared with kernel timestamps, and what each stage of the path costs.</p></div></li>
+    <li><span class="id">AN-4</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/EXCHANGE.md">A matching engine in 32-byte nodes</a><p>Order ids that carry their slot, queues linked through the nodes, the checks against a reference engine, and where the tail latency comes from.</p></div></li>
+    <li><span class="id">AN-5</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/EXCHANGE.md#6-hourly-vwap-from-itch">Hourly VWAP from ITCH</a><p>Which executions count as prints, how broken trades are taken back out, and a full day of results.</p></div></li>
+    <li><span class="id">AN-6</span><div><a href="https://github.com/tusharkanwaria/CPPeed/blob/main/docs/LATENCY.md#7-every-hot-path-component-before-and-after">Every hot-path component, before and after</a><p>Feed handlers, order book, order manager, risk and engine: each change measured, and each shown to leave behaviour unchanged.</p></div></li>
+  </ul>
+</section>
+
+<section id="start" aria-labelledby="h-start">
+  <h2 id="h-start"><span class="n">6</span>Build and run</h2>
+  <p>Linux, CMake 3.20 or later, GCC 12 or Clang 15 or later, and the OpenSSL and zlib headers.</p>
+<pre><code>git clone https://github.com/tusharkanwaria/CPPeed &amp;&amp; cd CPPeed
+cmake -B build -DCMAKE_BUILD_TYPE=Release &amp;&amp; cmake --build build -j
+ctest --test-dir build
+
+./build/cpeed_itch --synthetic 20000000 --repeat 3   <span class="c"># feed handler on a synthetic day</span>
+./build/cpeed_exchange                               <span class="c"># matching engine benchmarks</span>
+./build/cpeed_exchange --check 500000                <span class="c"># against the reference engine</span>
+./build/cpeed_venue --exchange 200000 &amp;              <span class="c"># an exchange on loopback</span>
+./build/cpeed_t2t --mode spin                        <span class="c"># a client that trades against it</span></code></pre>
+  <p>A NASDAQ sample day for <code>cpeed_itch</code>, about 5 GB compressed, is at <a href="https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/">emi.nasdaq.com</a>. Every program lists its options with <code>--help</code>.</p>
+</section>
+
+</div>
+</main>
+
+<footer>
+  <p>CPPeed, by <a href="https://github.com/tusharkanwaria">tusharkanwaria</a>.</p>
+  <p>Source, issues and full documentation: <a href="https://github.com/tusharkanwaria/CPPeed">github.com/tusharkanwaria/CPPeed</a></p>
+</footer>
+</div>
+<script src="site.js" defer></script>
+</body>
+</html>

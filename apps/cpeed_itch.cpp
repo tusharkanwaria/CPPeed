@@ -77,7 +77,8 @@ struct Options {
         "  --until HH:MM:SS      stop at this time of the trading day (books as of then)\n"
         "  --repeat K            in-memory inputs: run K times, report the fastest\n"
         "  --top SYM[,SYM]       print the final book of these symbols\n"
-        "  --json FILE           write the results as JSON\n",
+        "  --json FILE           write the results as JSON\n"
+        "(hourly VWAP per symbol: cpeed_vwap)\n",
         stderr);
     std::exit(2);
 }
